@@ -1,19 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-Orbit Pay - tap-to-pay + mini-bank control panel for ESP32 NFC readers and the
+Orbit Pay - tap-to-pay + mini-bank + item register for ESP32 NFC readers and the
 4.0" ESP32-32E touchscreen payment terminal.
 
-Deploy on PythonAnywhere (https://www2322.pythonanywhere.com):
-  Web tab -> Add a new web app -> Flask -> point the source at this folder
-  WSGI file:   from app import app as application
-  Then change ADMIN_PASSWORD and DEVICE_KEY below (and in both .ino files).
+New in this version
+  * Items: register products with a price and an NFC tag or barcode (Items tab).
+  * Scanning: tap an item tag on the reader, scan a barcode with a USB scanner or the
+    phone camera (Register tab) and the item lands in the cart.
+  * Cart: the terminal shows the cart; press Charge there (or on the dashboard), the
+    customer taps their card, and the sale is recorded with an item summary.
+  * Sounds: richer sound set (scanner beep that rises as the cart grows, item linked,
+    cart cleared, busy ...). The server still decides which cue plays where.
 
-Sounds: the server decides what sound each step makes ("cues"). Every event
-(charge sent, card tapped, PIN needed, wrong PIN, processing, approved, declined,
-card linked, timeout, cancel...) adds a named cue. The reader fetches its cues in
-the /api/tap reply and from /api/cues, the dashboard gets its cues in /api/state.
-
-This is a play-money system for a hobby project. NFC card UIDs are not secret,
+Deploy exactly like before (Render / PythonAnywhere). The database upgrades itself.
+This is a play-money system for a hobby project. NFC UIDs are not secret,
 so do not use it to move real money.
 """
 import csv
@@ -40,8 +40,9 @@ ONLINE_SECS = 25        # a device counts as online if it was seen this recently
 RESULT_SECS = 5         # how long the terminal shows Approved / Declined
 MAX_PIN_TRIES = 3
 PIN_LOCK_SECS = 300
-ENROLL_SECS = 30        # how long "link a card" waits for a tap
+ENROLL_SECS = 30        # how long "link a card / tag" waits for a scan
 MAX_CENTS = 10_000_000  # $100,000 hard cap per amount
+MAX_QTY = 99
 DEFAULT_ADMIN_PW = "orbit-admin"
 DEFAULT_DEVICE_KEY = "orbit-device-key"
 # ===========================================================================
@@ -129,6 +130,20 @@ CREATE TABLE IF NOT EXISTS cues(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, name TEXT NOT NULL,
   target TEXT NOT NULL, info TEXT DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS items(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  price INTEGER NOT NULL,
+  code TEXT UNIQUE,
+  status TEXT NOT NULL DEFAULT 'active',
+  sold INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cart(
+  item_id INTEGER PRIMARY KEY,
+  qty INTEGER NOT NULL,
+  added_at INTEGER NOT NULL
+);
 """
 
 
@@ -137,6 +152,9 @@ def init_db():
     try:
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
+        cols = [r[1] for r in c.execute("PRAGMA table_info(charges)")]
+        if "items" not in cols:     # upgrade an older database
+            c.execute("ALTER TABLE charges ADD COLUMN items INTEGER NOT NULL DEFAULT 0")
         c.commit()
     finally:
         c.close()
@@ -253,6 +271,12 @@ def uid_norm(s):
     return s if 8 <= len(s) <= 20 and len(s) % 2 == 0 else ""
 
 
+def code_norm(s):
+    """Barcode or NFC tag code: letters, digits and . _ - only, 3-40 chars."""
+    s = re.sub(r"[^0-9A-Za-z._\-]", "", str(s or "")).upper()
+    return s[:40] if len(s) >= 3 else ""
+
+
 def mask_uid(u):
     return "\u2022\u2022\u2022\u2022 " + u[-4:] if u else None
 
@@ -311,6 +335,14 @@ def acc_json(r):
     }
 
 
+def item_json(r):
+    return {
+        "id": r["id"], "name": r["name"], "price": r["price"], "code": r["code"],
+        "code_masked": ("\u2022\u2022\u2022\u2022 " + r["code"][-4:]) if r["code"] else None,
+        "sold": r["sold"], "grad": r["id"] % 6,
+    }
+
+
 def apply_balance(c, acc_id, delta, typ, memo="", charge_id=None):
     row = c.execute("SELECT balance FROM accounts WHERE id=?", (acc_id,)).fetchone()
     nb = row["balance"] + delta
@@ -337,8 +369,9 @@ def get_flash():
     return None
 
 
-# ---- enrollment ("link a card") ----
+# ---- enrollment ("link a card" / "link an item tag") ----
 def start_enroll(account_id):
+    set_kv("item_enroll", "")
     set_kv("enroll", json.dumps({"account_id": account_id, "until": now() + ENROLL_SECS}))
 
 
@@ -349,6 +382,134 @@ def get_enroll():
         return None
     if e and e["until"] > now():
         return e
+    return None
+
+
+def start_item_enroll(item_id):
+    set_kv("enroll", "")
+    set_kv("item_enroll", json.dumps({"item_id": item_id, "until": now() + ENROLL_SECS}))
+
+
+def get_item_enroll():
+    try:
+        e = json.loads(get_kv("item_enroll", "null"))
+    except ValueError:
+        return None
+    if e and e["until"] > now():
+        return e
+    return None
+
+
+# ---- cart ----
+def cart_lines():
+    rows = db().execute(
+        "SELECT c.item_id, c.qty, i.name, i.price FROM cart c JOIN items i ON i.id=c.item_id "
+        "WHERE i.status='active' ORDER BY c.added_at, c.item_id").fetchall()
+    return [{"item_id": r["item_id"], "name": r["name"], "price": r["price"], "qty": r["qty"],
+             "total": r["price"] * r["qty"]} for r in rows]
+
+
+def cart_json():
+    lines = cart_lines()
+    return {"lines": lines, "count": sum(l["qty"] for l in lines), "total": sum(l["total"] for l in lines)}
+
+
+def cart_change(item_id, delta):
+    with tx() as c:
+        r = c.execute("SELECT qty FROM cart WHERE item_id=?", (item_id,)).fetchone()
+        q = min(MAX_QTY, (r["qty"] if r else 0) + delta)
+        if q <= 0:
+            c.execute("DELETE FROM cart WHERE item_id=?", (item_id,))
+            q = 0
+        elif r:
+            c.execute("UPDATE cart SET qty=? WHERE item_id=?", (q, item_id))
+        else:
+            c.execute("INSERT INTO cart(item_id,qty,added_at) VALUES(?,?,?)", (item_id, q, now()))
+    return q
+
+
+def need_idle():
+    if active_charge():
+        raise Bad("Finish or cancel the current charge first", 409)
+
+
+def cart_summary(lines):
+    s = ", ".join((f"{l['name']} x{l['qty']}" if l["qty"] > 1 else l["name"]) for l in lines)
+    n = sum(l["qty"] for l in lines)
+    return s if len(s) <= 40 else f"{n} items"
+
+
+def cart_checkout():
+    need_idle()
+    cj = cart_json()
+    if not cj["lines"]:
+        raise Bad("The cart is empty")
+    if cj["total"] <= 0 or cj["total"] > MAX_CENTS:
+        raise Bad("Cart total is out of range")
+    t, cid = now(), secrets.token_hex(4)
+    memo = cart_summary(cj["lines"])
+    with tx() as c:
+        c.execute("INSERT INTO charges(id,amount,memo,status,created_at,expires_at,items) VALUES(?,?,?,?,?,?,1)",
+                  (cid, cj["total"], memo, "pending", t, t + get_settings()["timeout"]))
+    set_kv("flash", "")
+    log_event("charge", f"Cart {money(cj['total'])} sent to terminal - {memo}")
+    cue("charge_new")
+    return cid
+
+
+def cart_clear():
+    need_idle()
+    d = db()
+    had = d.execute("SELECT COUNT(*) n FROM cart").fetchone()["n"]
+    d.execute("DELETE FROM cart")
+    if had:
+        log_event("item", "Cart cleared")
+        cue("cart_cleared", "reader,web")
+
+
+# ---- items: enrolment and scanning ----
+def item_by_code(code):
+    return db().execute("SELECT * FROM items WHERE code=? AND status='active'", (code,)).fetchone()
+
+
+def scan_item(item):
+    if active_charge():
+        cue("busy", "reader,web")
+        return {"result": "busy", "name": item["name"]}
+    cart_change(item["id"], 1)
+    cj = cart_json()
+    log_event("item", f"Scanned {item['name']} {money(item['price'])}")
+    cue("item_added", info=str(cj["count"]))
+    return {"result": "item", "name": item["name"], "price": item["price"],
+            "count": cj["count"], "total": cj["total"]}
+
+
+def item_flow(code):
+    """Handles linking a tag/barcode to an item and scanning items.
+    Returns reply fields, or None when the code has nothing to do with items."""
+    d = db()
+    en = get_item_enroll()
+    item = item_by_code(code)
+    if en:
+        target = d.execute("SELECT * FROM items WHERE id=? AND status='active'", (en["item_id"],)).fetchone()
+        if not target:
+            set_kv("item_enroll", "")
+        else:
+            if item and item["id"] != target["id"]:
+                log_event("tap_unknown", f"Code already used by {item['name']}")
+                cue("duplicate")
+                return {"result": "duplicate", "name": item["name"]}
+            if not item and d.execute("SELECT 1 FROM accounts WHERE uid=? AND status!='closed'", (code,)).fetchone():
+                log_event("tap_unknown", "That card is linked to an account")
+                cue("duplicate")
+                return {"result": "duplicate", "name": "a card"}
+            d.execute("UPDATE items SET code=? WHERE id=?", (code, target["id"]))
+            set_kv("item_enroll", "")
+            log_event("enroll", f"Tag {mask_uid(code)} linked to {target['name']}")
+            cue("item_linked")
+            return {"result": "item_linked", "name": target["name"]}
+    if item:
+        return scan_item(item)
     return None
 
 
@@ -389,6 +550,10 @@ def settle(cid, acc_id):
         else:
             _, nb = apply_balance(c, acc_id, -ch["amount"], "payment", ch["memo"] or "Card payment", cid)
             res = ("approved", None, nb)
+            if ch["items"]:                      # a cart sale: count the items and empty the cart
+                for r in c.execute("SELECT item_id, qty FROM cart").fetchall():
+                    c.execute("UPDATE items SET sold=sold+? WHERE id=?", (r["qty"], r["item_id"]))
+                c.execute("DELETE FROM cart")
         finish_charge(c, cid, res[0], res[1], acc_id, res[2])
     name = acc["name"] if acc else "Unknown"
     if res[0] == "approved":
@@ -432,6 +597,12 @@ def terminal_view():
             "id": fin["id"], "ok": ok, "title": title, "sub": sub, "amount": fin["amount"],
             "holder": fin["aname"] or "", "balance": fin["balance_after"] if ok else None,
         })
+        return v
+    cj = cart_json()
+    if cj["lines"]:
+        v.update(mode="cart", count=cj["count"], cart_total=cj["total"],
+                 lines=[{"n": l["name"], "q": l["qty"], "p": l["total"]} for l in cj["lines"][:5]],
+                 more=max(0, len(cj["lines"]) - 5))
     return v
 
 
@@ -526,8 +697,6 @@ def api_state():
             info = {}
         devices.append({"id": r["id"], "role": r["role"], "last_seen": r["last_seen"],
                         "online": t - r["last_seen"] <= ONLINE_SECS, "info": info})
-    ch = d.execute("SELECT c.*, a.name AS aname FROM charges c LEFT JOIN accounts a ON a.id=c.account_id "
-                   "ORDER BY c.created_at DESC LIMIT 1").fetchone()
     expire_charges()
     ch = d.execute("SELECT c.*, a.name AS aname FROM charges c LEFT JOIN accounts a ON a.id=c.account_id "
                    "ORDER BY c.created_at DESC LIMIT 1").fetchone()
@@ -538,16 +707,20 @@ def api_state():
                   "created_at": ch["created_at"], "finished_at": ch["finished_at"],
                   "expires_in": max(0, ch["expires_at"] - t) if ch["status"] in ("pending", "need_pin") else 0}
     en = get_enroll()
+    ien = get_item_enroll()
     try:
         lt = json.loads(get_kv("last_tap", "null"))
     except ValueError:
         lt = None
     if lt:
         a = d.execute("SELECT name FROM accounts WHERE uid=?", (lt["uid"],)).fetchone()
-        lt = {"uid_masked": mask_uid(lt["uid"]), "ts": lt["ts"], "name": a["name"] if a else None}
+        it = d.execute("SELECT name FROM items WHERE code=? AND status='active'", (lt["uid"],)).fetchone()
+        lt = {"uid_masked": mask_uid(lt["uid"]), "ts": lt["ts"],
+              "name": a["name"] if a else (it["name"] if it else None)}
     recent = [tx_json(r) for r in d.execute(TX_SELECT + " ORDER BY t.id DESC LIMIT 8")]
     last_id = d.execute("SELECT COALESCE(MAX(id),0) m FROM transactions").fetchone()["m"]
     events = [dict(r) for r in d.execute("SELECT ts,kind,text FROM events ORDER BY id DESC LIMIT 14")]
+    items = [item_json(r) for r in d.execute("SELECT * FROM items WHERE status='active' ORDER BY name COLLATE NOCASE")]
     try:
         web_after = int(request.args.get("cue", -1))
     except ValueError:
@@ -557,6 +730,8 @@ def api_state():
         cues=web_cues, cue_last=cue_last,
         server_time=t, stats=stats, devices=devices, terminal=terminal_view(), charge=charge,
         enroll={"account_id": en["account_id"], "expires_in": en["until"] - t} if en else None,
+        item_enroll={"item_id": ien["item_id"], "expires_in": ien["until"] - t} if ien else None,
+        items=items, cart=cart_json(),
         last_tap=lt, recent=recent, last_txn_id=last_id, events=events, accounts=accounts,
         settings=get_settings(),
     )
@@ -685,6 +860,157 @@ def enroll_cancel():
     return jsonify(ok=True)
 
 
+# ============================== ADMIN: ITEMS ===============================
+def need_item(iid):
+    r = db().execute("SELECT * FROM items WHERE id=? AND status='active'", (iid,)).fetchone()
+    if not r:
+        raise Bad("Item not found", 404)
+    return r
+
+
+def check_code_free(code, item_id=None):
+    d = db()
+    o = d.execute("SELECT name FROM items WHERE code=? AND status='active' AND id IS NOT ?", (code, item_id)).fetchone()
+    if o:
+        raise Bad(f"That code is already used by {o['name']}")
+    if d.execute("SELECT 1 FROM accounts WHERE uid=? AND status!='closed'", (code,)).fetchone():
+        raise Bad("That code belongs to an account card")
+
+
+@app.get("/api/items")
+@admin_required
+def items_list():
+    return jsonify([item_json(r) for r in db().execute(
+        "SELECT * FROM items WHERE status='active' ORDER BY name COLLATE NOCASE")])
+
+
+@app.post("/api/items")
+@admin_required
+def items_create():
+    j = request.get_json(silent=True) or {}
+    name = str(j.get("name") or "").strip()[:40]
+    if not name:
+        raise Bad("Name is required")
+    price = to_cents(j.get("price"))
+    raw = str(j.get("code") or "").strip()
+    code = code_norm(raw) if raw else None
+    if raw and not code:
+        raise Bad("Code must have at least 3 letters or numbers")
+    if code:
+        check_code_free(code)
+    cur = db().execute("INSERT INTO items(name,price,code,created_at) VALUES(?,?,?,?)", (name, price, code, now()))
+    iid = cur.lastrowid
+    if j.get("enroll") and not code:
+        start_item_enroll(iid)
+    log_event("item", f"Item created: {name} {money(price)}")
+    cue("account_created", "web")
+    return jsonify(id=iid)
+
+
+@app.patch("/api/items/<int:iid>")
+@admin_required
+def items_patch(iid):
+    it = need_item(iid)
+    j = request.get_json(silent=True) or {}
+    d = db()
+    if "name" in j:
+        n = str(j["name"]).strip()[:40]
+        if not n:
+            raise Bad("Name is required")
+        d.execute("UPDATE items SET name=? WHERE id=?", (n, iid))
+    if "price" in j:
+        d.execute("UPDATE items SET price=? WHERE id=?", (to_cents(j["price"]), iid))
+    if "code" in j:
+        raw = str(j["code"] or "").strip()
+        if not raw:
+            d.execute("UPDATE items SET code=NULL WHERE id=?", (iid,))
+            log_event("item", f"Tag removed from {it['name']}")
+        else:
+            code = code_norm(raw)
+            if not code:
+                raise Bad("Code must have at least 3 letters or numbers")
+            check_code_free(code, iid)
+            d.execute("UPDATE items SET code=? WHERE id=?", (code, iid))
+    return jsonify(ok=True)
+
+
+@app.post("/api/items/<int:iid>/enroll")
+@admin_required
+def items_enroll(iid):
+    need_item(iid)
+    start_item_enroll(iid)
+    return jsonify(ok=True, seconds=ENROLL_SECS)
+
+
+@app.delete("/api/item-enroll")
+@admin_required
+def item_enroll_cancel():
+    set_kv("item_enroll", "")
+    return jsonify(ok=True)
+
+
+@app.delete("/api/items/<int:iid>")
+@admin_required
+def items_delete(iid):
+    it = need_item(iid)
+    d = db()
+    d.execute("UPDATE items SET status='closed', code=NULL WHERE id=?", (iid,))
+    d.execute("DELETE FROM cart WHERE item_id=?", (iid,))
+    log_event("item", f"Item deleted: {it['name']}")
+    return jsonify(ok=True)
+
+
+@app.post("/api/scan")
+@admin_required
+def api_scan():
+    """Barcode typed, scanned by a USB scanner or read by the phone camera."""
+    j = request.get_json(silent=True) or {}
+    code = code_norm(j.get("code"))
+    if not code:
+        raise Bad("That code is not valid")
+    set_kv("last_tap", json.dumps({"uid": code, "ts": now()}))
+    r = item_flow(code)
+    if r is None:
+        cue("unknown_card", "web")
+        raise Bad("Unknown code. Register the item in the Items tab first.", 404)
+    if r["result"] == "busy":
+        raise Bad("Finish or cancel the current charge first", 409)
+    if r["result"] == "duplicate":
+        raise Bad("That code is already in use", 409)
+    return jsonify(ok=True, **r)
+
+
+# ============================== ADMIN: CART ================================
+@app.post("/api/cart/add")
+@admin_required
+def cart_add_api():
+    j = request.get_json(silent=True) or {}
+    need_idle()
+    it = need_item(int(j.get("item_id", 0)))
+    delta = int(j.get("delta", 1))
+    if delta == 0:
+        raise Bad("Bad request")
+    q = cart_change(it["id"], delta)
+    if delta > 0:
+        cue("item_added", info=str(cart_json()["count"]))
+    else:
+        cue("item_removed", "reader,web")
+    return jsonify(ok=True, qty=q)
+
+
+@app.post("/api/cart/clear")
+@admin_required
+def cart_clear_api():
+    cart_clear()
+    return jsonify(ok=True)
+
+
+@app.post("/api/cart/checkout")
+@admin_required
+def cart_checkout_api():
+    return jsonify(id=cart_checkout())
+
+
 # ============================ ADMIN: CHARGES ===============================
 @app.post("/api/charges")
 @admin_required
@@ -697,7 +1023,7 @@ def charge_create():
     with tx() as c:
         c.execute("UPDATE charges SET status='cancelled', reason='Replaced by a new charge', finished_at=? "
                   "WHERE status IN ('pending','need_pin')", (t,))
-        c.execute("INSERT INTO charges(id,amount,memo,status,created_at,expires_at) VALUES(?,?,?,?,?,?)",
+        c.execute("INSERT INTO charges(id,amount,memo,status,created_at,expires_at,items) VALUES(?,?,?,?,?,?,0)",
                   (cid, amt, memo, "pending", t, t + get_settings()["timeout"]))
     set_kv("flash", "")
     log_event("charge", f"Charge {money(amt)} sent to terminal" + (f" - {memo}" if memo else ""))
@@ -831,10 +1157,12 @@ def dev_tap():
     if en:
         other = d.execute("SELECT name FROM accounts WHERE uid=? AND id!=? AND status!='closed'",
                           (uid, en["account_id"])).fetchone()
-        if other:
-            log_event("tap_unknown", f"Card already linked to {other['name']}")
+        used = item_by_code(uid)
+        if other or used:
+            nm = other["name"] if other else used["name"]
+            log_event("tap_unknown", f"Card already linked to {nm}")
             cue("duplicate")
-            return reply(result="duplicate", name=other["name"])
+            return reply(result="duplicate", name=nm)
         acc = d.execute("SELECT * FROM accounts WHERE id=? AND status!='closed'", (en["account_id"],)).fetchone()
         if acc:
             d.execute("UPDATE accounts SET uid=? WHERE id=?", (uid, acc["id"]))
@@ -843,6 +1171,11 @@ def dev_tap():
             cue("enrolled")
             return reply(result="enrolled", name=acc["name"])
         set_kv("enroll", "")
+
+    # 2) an item tag (register it, or add it to the cart)?
+    r = item_flow(uid)
+    if r is not None:
+        return reply(**r)
 
     acc = d.execute("SELECT * FROM accounts WHERE uid=? AND status!='closed'", (uid,)).fetchone()
     ch = active_charge()
@@ -857,7 +1190,7 @@ def dev_tap():
         cue("known_card")
         return reply(result="known", name=acc["name"])
 
-    # 2) a charge is waiting
+    # 3) a charge is waiting
     if acc["status"] != "active":
         with tx() as c:
             finish_charge(c, ch["id"], "declined", "Card is frozen", acc["id"])
@@ -940,6 +1273,19 @@ def dev_terminal_cancel():
     if cur.rowcount > 0:
         cue("cancelled")
     log_event("cancel", "Charge cancelled at the terminal")
+    return jsonify(ok=True)
+
+
+@app.post("/api/terminal/checkout")
+@device_required
+def dev_terminal_checkout():
+    return jsonify(ok=True, id=cart_checkout())
+
+
+@app.post("/api/terminal/clear")
+@device_required
+def dev_terminal_clear():
+    cart_clear()
     return jsonify(ok=True)
 
 
@@ -1036,7 +1382,7 @@ main{padding:28px 34px 70px;max-width:1320px;width:100%}
 .fld input:focus,.search input:focus,.memo:focus{border-color:var(--acc);box-shadow:0 0 0 4px rgba(124,108,255,.18)}
 .chk{display:flex;align-items:center;gap:10px;font-size:14px;margin:6px 0 14px;color:var(--text)}
 .chk input{width:18px;height:18px;accent-color:var(--acc)}
-.search{position:relative;flex:1;min-width:200px;max-width:340px}
+.search{position:relative;flex:1;min-width:200px;max-width:380px}
 .search .ic{position:absolute;left:13px;top:50%;transform:translateY(-50%);color:var(--mut)}
 .search input{padding-left:40px}
 .toolbar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:18px}
@@ -1103,6 +1449,26 @@ main{padding:28px 34px 70px;max-width:1320px;width:100%}
 .spin{width:14px;height:14px;border-radius:50%;border:2.5px solid currentColor;border-right-color:transparent;animation:rot .8s linear infinite}
 @keyframes rot{to{transform:rotate(360deg)}}
 
+/* ---------- register / items ---------- */
+.igrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}
+.tile{display:flex;flex-direction:column;gap:6px;justify-content:space-between;text-align:left;min-height:92px;padding:14px;border-radius:16px;background:var(--card);border:1px solid var(--line);transition:.15s}
+.tile:hover{border-color:var(--acc);transform:translateY(-2px);background:var(--card2)}
+.tile:active{transform:scale(.96)}
+.tile b{font-size:15px;line-height:1.25}
+.tile .pr{color:var(--acc2);font-weight:800;font-variant-numeric:tabular-nums}
+.tile .tg{font-size:11px;color:var(--mut);font-weight:600}
+.cart-line{display:flex;align-items:center;gap:10px;padding:11px 0;border-top:1px solid var(--line)}
+.cart-line .cn{flex:1;min-width:0;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cart-line .cp{font-variant-numeric:tabular-nums;font-weight:700;min-width:70px;text-align:right}
+.qty{display:inline-flex;align-items:center;gap:8px;font-weight:700}
+.qty button{width:28px;height:28px;border-radius:9px;background:var(--card2);border:1px solid var(--line);font-weight:800;line-height:1}
+.qty button:hover{border-color:var(--acc)}
+.cart-total{display:flex;justify-content:space-between;align-items:baseline;margin:14px 0 6px;font-weight:800}
+.cart-total span:last-child{font-size:34px;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+.cart-act{display:grid;grid-template-columns:1fr 2fr;gap:10px;margin-top:12px}
+.bump{animation:bump .35s}
+@keyframes bump{40%{transform:scale(1.06)}}
+
 .device{width:340px;max-width:100%;margin:0 auto;padding:13px;border-radius:40px;background:linear-gradient(160deg,#222c4e,#0a0f20);box-shadow:0 30px 70px rgba(0,0,0,.6),inset 0 0 0 1px rgba(255,255,255,.12),inset 0 2px 0 rgba(255,255,255,.1)}
 .dwrap{width:314px;height:471px;border-radius:26px;overflow:hidden;position:relative;background:#050914;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06)}
 .dscreen{position:absolute;left:0;top:0;width:320px;height:480px;transform:scale(.98125);transform-origin:0 0;background:linear-gradient(180deg,#0b1226,#070b16);display:flex;flex-direction:column;overflow:hidden}
@@ -1117,6 +1483,8 @@ main{padding:28px 34px 70px;max-width:1320px;width:100%}
 .ts-bar i{display:block;height:100%;background:linear-gradient(90deg,var(--acc),var(--acc2));border-radius:5px;transition:width 1s linear}
 .ts-cancel{margin-top:auto;width:100%;padding:13px;border-radius:14px;border:1.5px solid rgba(255,255,255,.18);font-weight:700;color:var(--mut)}
 .ts-flash{position:absolute;left:16px;right:16px;top:52px;padding:12px;border-radius:14px;background:rgba(251,113,133,.95);color:#fff;font-weight:700;text-align:center;font-size:15px;animation:pop .3s}
+.ts-row{display:flex;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.08);font-size:15px;width:100%;text-align:left}
+.ts-row span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .waves{width:112px;height:112px;margin:14px 0 4px}
 .waves path{opacity:.2;animation:wv 1.8s infinite}
 .waves .w2{animation-delay:.22s}.waves .w3{animation-delay:.44s}
@@ -1142,6 +1510,7 @@ main{padding:28px 34px 70px;max-width:1320px;width:100%}
 .mact{display:flex;gap:10px;justify-content:flex-end;margin-top:8px}
 .mrow{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:16px 0}
 .enroll-box{display:flex;align-items:center;gap:14px;padding:16px;border-radius:16px;background:rgba(124,108,255,.12);border:1px solid rgba(124,108,255,.4);margin:14px 0}
+.enroll-box>div:last-child{flex:1}
 .ring{width:46px;height:46px;border-radius:50%;border:3px solid var(--acc);position:relative;flex:none}
 .ring:after{content:"";position:absolute;inset:-3px;border-radius:50%;border:3px solid var(--acc);animation:ping 1.4s infinite}
 @keyframes ping{from{transform:scale(1);opacity:.8}to{transform:scale(1.7);opacity:0}}
@@ -1169,8 +1538,8 @@ input[type=range]{width:100%;accent-color:var(--acc)}
 .lcard .fld{text-align:left}
 .lerr{color:var(--bad);font-size:13.5px;min-height:20px;margin-bottom:8px;font-weight:600}
 
-.tabbar{display:none;position:fixed;left:0;right:0;bottom:0;padding:8px 8px calc(8px + env(safe-area-inset-bottom));background:rgba(9,14,30,.88);backdrop-filter:blur(18px);border-top:1px solid var(--line);z-index:30;justify-content:space-around}
-.tabbar button{display:flex;flex-direction:column;align-items:center;gap:3px;font-size:10.5px;font-weight:700;color:var(--mut);padding:6px 10px;border-radius:12px}
+.tabbar{display:none;position:fixed;left:0;right:0;bottom:0;padding:8px 4px calc(8px + env(safe-area-inset-bottom));background:rgba(9,14,30,.88);backdrop-filter:blur(18px);border-top:1px solid var(--line);z-index:30;justify-content:space-around}
+.tabbar button{display:flex;flex-direction:column;align-items:center;gap:3px;font-size:10px;font-weight:700;color:var(--mut);padding:6px 4px;border-radius:12px;min-width:0}
 .tabbar button.on{color:#fff}.tabbar button.on .ic{color:var(--acc2)}
 
 @media(max-width:1100px){.tgrid{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(2,1fr)}.grid2{grid-template-columns:1fr}}
@@ -1236,13 +1605,16 @@ copy:'<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 
 up:'<path d="M12 19V5M5 12l7-7 7 7"/>',down:'<path d="M12 5v14M19 12l-7 7-7-7"/>',
 wallet:'<path d="M20 12V8a2 2 0 0 0-2-2H5a2 2 0 0 1 0-4h13M3 6v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/><path d="M17 14h.01"/>',
 bolt:'<path d="M13 2L3 14h9l-1 8 10-12h-9z"/>',
-cal:'<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>'
+cal:'<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>',
+cart:'<circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.7 13.4a2 2 0 0 0 2 1.6h9.7a2 2 0 0 0 2-1.6L23 6H6"/>',
+tag:'<path d="M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0L2 12V2h10l8.6 8.6a2 2 0 0 1 0 2.8z"/><path d="M7 7h.01"/>',
+cam:'<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/>'
 };
 const ic=(n,c='')=>`<svg class="ic ${c}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${I[n]}</svg>`;
 
-let S=null, authed=false, view='overview', skew=0, prevCharge=null, lastCue=-1;
+let S=null, authed=false, view='overview', skew=0, prevCharge=null, lastCue=-1, prevIE=null;
 
-/* ---------- sounds (same glass-bell voice as the NFC reader) ---------- */
+/* ---------- sounds (glass-bell voice with a soft echo, same as the NFC reader) ---------- */
 const SND=(()=>{
   let ctx=null,muted=false;
   try{muted=localStorage.getItem('orbit_mute')==='1'}catch(e){}
@@ -1251,18 +1623,22 @@ const SND=(()=>{
     if(ctx.state==='suspended')ctx.resume();return ctx};
   // [startMs, Hz, ringMs, loudness 0-1, brightness 0-1]
   const P={
-    charge_new:[[0,1568,140,.5,.35],[150,1568,260,.55,.35]],
+    charge_new:[[0,1760,200,.5,.4],[130,2349,420,.55,.4]],
     processing:[[0,1319,70,.45,.25],[80,1568,90,.5,.25]],
     pin_needed:[[0,1175,220,.65,.45],[120,1568,380,.75,.45]],
     pin_wrong:[[0,1175,150,.7,.2],[130,988,300,.75,.15]],
-    approved:[[0,1047,260,.75,.65],[110,1568,650,.9,.7],[110,3136,350,.1,0]],
+    approved:[[0,1047,300,.7,.65],[90,1319,300,.7,.65],[180,1568,350,.8,.65],[270,2093,800,.9,.7]],
     enrolled:[[0,1047,260,.72,.6],[120,1319,260,.78,.6],[240,1568,300,.82,.6],[360,2093,700,.88,.55]],
+    item_linked:[[0,1319,150,.7,.5],[85,1760,150,.75,.5],[170,2349,180,.8,.5],[255,2637,650,.85,.55]],
     known_card:[[0,1568,380,.8,.55]],
     unknown_card:[[0,988,140,.7,.2],[150,740,380,.75,.15]],
     declined:[[0,1319,200,.8,.25],[140,880,420,.85,.15]],
     declined_funds:[[0,1319,150,.75,.25],[120,1047,150,.75,.2],[240,784,420,.85,.15]],
     declined_frozen:[[0,660,150,.85,.1],[170,660,350,.85,.1]],
     cancelled:[[0,1047,120,.55,.25],[110,784,220,.55,.15]],
+    busy:[[0,466,110,.6,.2],[130,466,220,.6,.2]],
+    cart_cleared:[[0,1568,110,.5,.3],[90,1175,110,.5,.25],[180,880,320,.55,.2]],
+    item_removed:[[0,1760,90,.45,.3],[70,1319,220,.45,.25]],
     topup:[[0,1319,200,.7,.5],[90,1760,420,.8,.5]],
     withdraw:[[0,1760,200,.65,.4],[90,1319,380,.7,.35]],
     refund:[[0,1568,200,.6,.4],[120,1175,260,.65,.35],[240,1568,420,.7,.4]],
@@ -1276,14 +1652,19 @@ const SND=(()=>{
     g.gain.setValueAtTime(0.0001,t0);
     g.gain.linearRampToValueAtTime(amp,t0+.008);
     g.gain.exponentialRampToValueAtTime(0.002,t0+dur);
-    [[1,1],[2,.3*br],[3,.1*br],[1.004,.35]].forEach(([m,a])=>{
+    [[1,1],[2,.3*br],[3,.1*br],[1.004,.35],[2.76,.16*br]].forEach(([m,a])=>{
       if(a<=0)return;const o=c.createOscillator(),og=c.createGain();
-      o.type='sine';o.frequency.value=f*m;og.gain.value=a/1.35;
+      o.type='sine';o.frequency.value=f*m;og.gain.value=a/1.5;
       o.connect(og);og.connect(g);o.start(t0);o.stop(t0+dur+.05)});
   }
-  function play(name){
-    if(muted)return;const p=P[name];if(!p)return;const c=ensure();if(!c)return;
+  function play(name,info){
+    if(muted)return;let p=P[name];
+    if(name==='item_added'){const f=2200+Math.min(+info||0,8)*60;p=[[0,f,70,.55,.7],[55,f*1.335,140,.55,.7]]}
+    if(!p)return;const c=ensure();if(!c)return;
     const out=c.createGain();out.gain.value=.3;out.connect(c.destination);
+    const dl=c.createDelay(.5),fb=c.createGain(),wet=c.createGain();     // soft echo
+    dl.delayTime.value=.085;fb.gain.value=.28;wet.gain.value=.32;
+    out.connect(dl);dl.connect(fb);fb.connect(dl);dl.connect(wet);wet.connect(c.destination);
     const t=c.currentTime+.02;
     p.forEach(([s,f,d,a,b])=>note(c,out,t+s/1000,f,d/1000,a,b));
   }
@@ -1291,7 +1672,7 @@ const SND=(()=>{
   return{play,isMuted:()=>muted,toggle(){muted=!muted;try{localStorage.setItem('orbit_mute',muted?'1':'0')}catch(e){}if(!muted)play('known_card')}};
 })();
 
-const NAV=[['overview','Overview','home'],['terminal','Terminal','card'],['accounts','Accounts','users'],['transactions','Transactions','list'],['settings','Settings','sliders']];
+const NAV=[['overview','Overview','home'],['register','Register','cart'],['terminal','Terminal','card'],['items','Items','tag'],['accounts','Accounts','users'],['transactions','Transactions','list'],['settings','Settings','sliders']];
 
 /* ---------- api ---------- */
 async function api(path,opt={}){
@@ -1356,11 +1737,12 @@ function termScreen(v){
   const head=`<div class="ts-head"><span>${esc(v.merchant)}</span><span><i class="dot on"></i>online</span></div>`;
   const flash=v.flash?`<div class="ts-flash">${esc(v.flash.msg)}</div>`:'';
   if(v.mode==='charge')return head+`<div class="ts-body"><div class="ts-lab">TOTAL</div><div class="ts-amt">${money(v.amount)}</div><div class="ts-memo">${esc(v.memo)}</div>${wavesSVG()}<div class="ts-tap">Tap card to pay</div><div class="ts-bar"><i id="ts-fill"></i></div><div class="ts-cancel">Cancel</div></div>${flash}`;
+  if(v.mode==='cart')return head+`<div class="ts-body" style="align-items:stretch"><div class="ts-lab" style="display:flex;justify-content:space-between;margin-bottom:6px"><span>CART</span><span>${v.count} item${v.count===1?'':'s'}</span></div>${v.lines.map(l=>`<div class="ts-row"><span>${l.q>1?l.q+'x ':''}${esc(l.n)}</span><b>${money(l.p)}</b></div>`).join('')}${v.more?`<div class="ts-memo">+${v.more} more</div>`:''}<div style="margin-top:auto;text-align:center"><div class="ts-lab">TOTAL</div><div class="ts-amt" style="font-size:40px">${money(v.cart_total)}</div></div><div style="display:flex;gap:8px;margin-top:10px"><div class="ts-cancel" style="margin:0;flex:1">Clear</div><div class="ts-cancel" style="margin:0;flex:2;background:linear-gradient(135deg,var(--acc),#5b8cff);border:0;color:#fff">Charge</div></div></div>`;
   if(v.mode==='pin')return head+`<div class="ts-body"><div class="ts-lab">${esc((v.holder||'').toUpperCase())}</div><div class="ts-amt" style="font-size:40px">${money(v.amount)}</div><div class="ts-memo">Enter your PIN</div><div class="ts-dots"><i></i><i></i><i></i><i></i></div><div class="ts-memo" style="color:#fda4af">${v.attempts_left<3?v.attempts_left+' tries left':''}</div><div class="ts-kp">${'123456789'.split('').map(n=>`<b>${n}</b>`).join('')}<b>&times;</b><b>0</b><b>&#10003;</b></div></div>${flash}`;
   if(v.mode==='result'){const r=v.result;return head+`<div class="ts-body"><div class="ts-circle ${r.ok?'ok':'no'}"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">${r.ok?I.check:I.x}</svg></div><div class="ts-title">${esc(r.title)}</div><div class="ts-sub">${esc(r.sub)}</div><div class="ts-amt" style="font-size:36px;margin-top:20px">${money(r.amount)}</div>${r.ok&&r.balance!=null?`<div class="ts-sub">Remaining ${money(r.balance)}</div>`:''}</div>`}
   return head+`<div class="ts-body" style="justify-content:center">${wavesSVG()}<div class="ts-idle-t">Ready</div><div class="ts-sub">Waiting for a payment</div></div>`;
 }
-const termSig=v=>JSON.stringify([v.mode,v.amount,v.memo,v.flash&&v.flash.id,v.result&&v.result.id,v.attempts_left,v.holder,v.merchant]);
+const termSig=v=>JSON.stringify([v.mode,v.amount,v.memo,v.flash&&v.flash.id,v.result&&v.result.id,v.attempts_left,v.holder,v.merchant,v.cart_total,v.count,v.lines]);
 function termPreview(v,box){
   const sig=termSig(v);
   if(box._sig!==sig){box._sig=sig;box.innerHTML=termScreen(v)}
@@ -1392,7 +1774,7 @@ V.overview={
     const sg=JSON.stringify(st.volume_7d);
     if(this.sigs.c!==sg){this.sigs.c=sg;drawChart($('#chart'),st.volume_7d);
       const tot=st.volume_7d.reduce((a,d)=>a+d.cents,0);$('#chart-total').textContent=money(tot)+' total'}
-    const fk={payment:'ok',declined:'bad',tap_unknown:'bad',tap:'',enroll:'cy',account:'mu',adjust:'warn',refund:'cy',charge:'',cancel:'mu',pin:'warn'};
+    const fk={payment:'ok',declined:'bad',tap_unknown:'bad',tap:'',enroll:'cy',account:'mu',adjust:'warn',refund:'cy',charge:'',cancel:'mu',pin:'warn',item:'cy'};
     const fs=JSON.stringify(S.events.map(e=>[e.ts,e.text]));
     if(this.sigs.f!==fs){this.sigs.f=fs;
       $('#feed').innerHTML=S.events.length?S.events.map(e=>`<div class="fi"><span class="fd ${fk[e.kind]||''}"></span><span class="ft">${esc(e.text)}</span><span class="fa">${ago(e.ts)}</span></div>`).join(''):`<div class="empty">Nothing yet. Send a charge from the Terminal tab.</div>`}
@@ -1414,6 +1796,117 @@ function drawChart(el,days){
 function txRows(list,withAction){
   return list.map(t=>`<tr><td class="mut">${ago(t.ts)}</td><td><b>${esc(t.account_name)}</b></td><td><span class="bdg b-${t.type}">${t.type}</span></td><td class="mut">${esc(t.memo)}</td><td class="r ${t.amount<0?'amt-neg':'amt-pos'}"><b>${t.amount>0?'+':''}${money(t.amount)}</b></td><td class="r mut">${money(t.balance_after)}</td>${withAction?`<td class="r">${t.type==='payment'&&!t.refunded?`<button class="btn sm" data-refund="${t.id}">${ic('undo')}Refund</button>`:t.refunded?'<span class="mut">refunded</span>':''}</td>`:''}</tr>`).join('');
 }
+
+/* ---- register (items + cart + scanning) ---- */
+async function scanCode(code){
+  try{const r=await api('/api/scan',{body:{code}});
+    toast(r.result==='item'?`Added ${r.name}`:r.result==='item_linked'?`Code linked to ${r.name}`:'Done','ok');
+  }catch(e){toast(e.message,'bad')}
+  tick();
+}
+async function cartAdd(id,delta){try{await api('/api/cart/add',{body:{item_id:id,delta}})}catch(e){toast(e.message,'bad')}tick()}
+async function openCamera(){
+  if(!('BarcodeDetector' in window)){toast('This browser cannot scan with the camera. Use a USB scanner or type the code.','bad');return}
+  let stream=null,stop=false;
+  const m=openModal(`<h2>Scan with camera</h2><p class="mut">Point it at a barcode or QR code.</p><video id="cam-v" playsinline muted style="width:100%;border-radius:16px;background:#000"></video><div class="mact"><button class="btn" data-x>Close</button></div>`,()=>{stop=true;stream&&stream.getTracks().forEach(t=>t.stop())});
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+    const v=$('#cam-v',m);v.srcObject=stream;await v.play();
+    const det=new BarcodeDetector();let last='',lt=0;
+    (async function loop(){
+      while(!stop){
+        try{const r=await det.detect(v);if(r.length){const c=String(r[0].rawValue||''),t=Date.now();
+          if(c&&(c!==last||t-lt>2500)){last=c;lt=t;await scanCode(c.replace(/[^0-9A-Za-z._-]/g,''))}}}catch(e){}
+        await new Promise(r=>setTimeout(r,250));
+      }})();
+  }catch(e){toast('Camera not available','bad');closeModal()}
+}
+V.register={
+  mount(el){
+    el.innerHTML=`<div class="tgrid"><div>
+      <div class="toolbar"><div class="search">${ic('nfc')}<input id="scan-in" placeholder="Scan a barcode or type a code, then Enter" autocomplete="off" autocapitalize="off"></div><button class="btn" id="cam-btn">${ic('cam')}Camera</button></div>
+      <div class="igrid" id="reg-grid"></div></div>
+      <div class="panel pos" id="cart-panel"></div></div>`;
+    this.sg='';this.sc='';this.lastTotal=null;
+    const si=$('#scan-in');
+    si.onkeydown=e=>{if(e.key!=='Enter')return;const code=si.value.trim();si.value='';if(code)scanCode(code)};
+    $('#cam-btn').onclick=openCamera;
+    $('#reg-grid').onclick=e=>{const t=e.target.closest('[data-add]');if(t)cartAdd(+t.dataset.add,1)};
+    $('#cart-panel').onclick=async e=>{
+      const q=e.target.closest('[data-q]');if(q){const [id,d]=q.dataset.q.split(':');cartAdd(+id,+d);return}
+      if(e.target.closest('[data-clr]')){await act(()=>api('/api/cart/clear',{body:{}}));return}
+      if(e.target.closest('[data-chk]')){await act(()=>api('/api/cart/checkout',{body:{}}),'Sent to terminal')}
+    };
+    if(!matchMedia('(pointer:coarse)').matches)si.focus();
+  },
+  update(){
+    const gs=JSON.stringify(S.items);
+    if(gs!==this.sg){this.sg=gs;
+      $('#reg-grid').innerHTML=S.items.map(i=>`<button class="tile" data-add="${i.id}"><b>${esc(i.name)}</b><span><span class="pr">${money(i.price)}</span><div class="tg">${i.code_masked?esc(i.code_masked):'no tag yet'}</div></span></button>`).join('')||`<div class="empty" style="grid-column:1/-1">No items yet. Add some in the Items tab.</div>`}
+    const c=S.charge,cj=S.cart;
+    const active=c&&(c.status==='pending'||c.status==='need_pin');
+    const recent=c&&c.finished_at&&(S.server_time-c.finished_at<8)&&['approved','declined'].includes(c.status);
+    const cs=JSON.stringify([cj,active&&[c.id,c.status,c.expires_in],recent&&[c.id,c.status]]);
+    if(cs===this.sc)return;this.sc=cs;
+    let h=`<div class="ph"><h3>Cart</h3><span class="mut">${cj.count} item${cj.count===1?'':'s'}</span></div>`;
+    if(recent&&!active)h+=`<div style="margin-bottom:10px"><span class="status-chip ${c.status==='approved'?'sc-ok':'sc-bad'}">${ic(c.status==='approved'?'check':'x')}${c.status==='approved'?'Paid &middot; '+esc(c.holder||''):'Declined &middot; '+esc(c.reason||'')}</span></div>`;
+    h+=cj.lines.map(l=>`<div class="cart-line"><div class="cn">${esc(l.name)}<div class="mut" style="font-size:12px;font-weight:500">${money(l.price)} each</div></div>${active?`<span class="mut">&times;${l.qty}</span>`:`<span class="qty"><button data-q="${l.item_id}:-1">&minus;</button>${l.qty}<button data-q="${l.item_id}:1">+</button></span>`}<span class="cp">${money(l.total)}</span></div>`).join('')||`<div class="empty">Scan an item tag or barcode,<br>or tap an item on the left.</div>`;
+    h+=`<div class="cart-total"><span class="mut">Total</span><span id="cart-sum">${money(cj.total)}</span></div>`;
+    if(active)h+=`<div style="text-align:center"><span class="status-chip sc-wait"><i class="spin"></i>${c.status==='need_pin'?esc(c.holder||'Customer')+' is entering PIN':'Waiting for card &middot; '+c.expires_in+'s'}</span><div style="margin-top:12px"><button class="btn danger" data-cancel="${c.id}">Cancel charge</button></div></div>`;
+    else h+=`<div class="cart-act"><button class="btn" data-clr ${cj.count?'':'disabled'}>Clear</button><button class="btn primary" data-chk ${cj.count?'':'disabled'}>${ic('nfc')}Charge ${money(cj.total)}</button></div>`;
+    $('#cart-panel').innerHTML=h;
+    if(this.lastTotal!==null&&this.lastTotal!==cj.total){const s=$('#cart-sum');s&&s.classList.add('bump')}
+    this.lastTotal=cj.total;
+  }
+};
+
+/* ---- items ---- */
+async function newItem(){
+  const r=await ask({title:'New item',sub:'Give it a name and price. Then tap its NFC tag on the reader, or scan its barcode, to register it.',ok:'Create item',fields:[
+    {id:'name',label:'Name',placeholder:'e.g. Iced coffee',attrs:'maxlength="40"'},
+    {id:'price',label:'Price ($)',type:'number',attrs:'step="0.01" min="0.01"',placeholder:'0.00'},
+    {id:'code',label:'Barcode (optional, if you already know it)',attrs:'maxlength="40"'},
+    {id:'enroll',type:'check',label:'Scan its tag or barcode right now',value:true}]});
+  if(!r)return;
+  await act(()=>api('/api/items',{body:r}),'Item created');
+}
+async function itemClick(e){
+  const b=e.target.closest('[data-i]');if(!b)return;e.preventDefault();
+  const k=b.dataset.i,id=+b.dataset.id,cur=S.items.find(x=>x.id===id);
+  if(k==='cancel'){await act(()=>api('/api/item-enroll',{method:'DELETE'}));return}
+  if(k==='tag'){await act(()=>api(`/api/items/${id}/enroll`,{method:'POST',body:{}}));return}
+  if(k==='unlink'){await act(()=>api('/api/items/'+id,{method:'PATCH',body:{code:''}}),'Tag removed');return}
+  if(!cur)return;
+  if(k==='edit'){
+    const r=await ask({title:'Edit item',ok:'Save',fields:[{id:'name',label:'Name',value:cur.name,attrs:'maxlength="40"'},{id:'price',label:'Price ($)',type:'number',value:(cur.price/100).toFixed(2),attrs:'step="0.01" min="0.01"'},{id:'code',label:'Barcode / tag code (optional)',value:cur.code||'',attrs:'maxlength="40"'}]});
+    if(r)await act(()=>api('/api/items/'+id,{method:'PATCH',body:r}),'Item saved');
+  }else if(k==='del'){
+    const r=await ask({title:'Delete item?',sub:esc(cur.name)+' will be removed from the register.',ok:'Delete',danger:true});
+    if(r)await act(()=>api('/api/items/'+id,{method:'DELETE'}),'Item deleted');
+  }
+}
+V.items={
+  q:'',
+  mount(el){
+    el.innerHTML=`<div class="toolbar"><div class="search">${ic('search')}<input id="it-q" placeholder="Search items" value="${esc(this.q)}"></div><div class="sp"></div><button class="btn primary" id="it-new">${ic('plus')}New item</button></div>
+    <div id="it-en"></div>
+    <div class="panel"><div class="twrap"><table class="tbl"><thead><tr><th>Item</th><th class="r">Price</th><th>Tag / barcode</th><th class="r">Sold</th><th></th></tr></thead><tbody id="it-body"></tbody></table></div></div>`;
+    $('#it-q').oninput=e=>{this.q=e.target.value;this.sig='';this.update()};
+    $('#it-new').onclick=newItem;
+    el.onclick=itemClick;this.sig='';this.esig='';
+  },
+  update(){
+    const en=S.item_enroll,list=S.items.filter(i=>i.name.toLowerCase().includes(this.q.toLowerCase()));
+    const t=en&&S.items.find(i=>i.id===en.item_id);
+    const es=t?String(t.id):'';
+    if(es!==this.esig){this.esig=es;
+      $('#it-en').innerHTML=t?`<div class="enroll-box"><div class="ring"></div><div><b>Register ${esc(t.name)}</b><div class="mut" style="font-size:13px;margin:2px 0 8px">Tap its NFC tag on the reader, or scan a barcode below &middot; <span id="en-s">${en.expires_in}</span>s &middot; <a href="#" data-i="cancel" style="color:var(--acc2)">cancel</a></div><input class="memo" id="en-in" placeholder="Scan a barcode here, then Enter" autocomplete="off"></div></div>`:'';
+      const ei=$('#en-in');if(ei){ei.onkeydown=e=>{if(e.key==='Enter'){const c=ei.value.trim();ei.value='';if(c)scanCode(c)}};setTimeout(()=>ei.focus(),30)}}
+    else if(t){const s=$('#en-s');s&&(s.textContent=en.expires_in)}
+    const sg=JSON.stringify(list);if(sg===this.sig)return;this.sig=sg;
+    $('#it-body').innerHTML=list.map(i=>`<tr><td><b>${esc(i.name)}</b></td><td class="r">${money(i.price)}</td><td>${i.code_masked?`<span class="mut">${esc(i.code_masked)}</span> <button class="btn sm" data-i="unlink" data-id="${i.id}">Unlink</button>`:`<button class="btn sm" data-i="tag" data-id="${i.id}">${ic('nfc')}Register tag</button>`}</td><td class="r mut">${i.sold}</td><td class="r"><button class="btn sm" data-i="edit" data-id="${i.id}">Edit</button> <button class="btn sm danger" data-i="del" data-id="${i.id}" aria-label="Delete">${ic('trash')}</button></td></tr>`).join('')||`<tr><td colspan="5" class="empty">No items yet. Create one, then scan its tag.</td></tr>`;
+  }
+};
 
 /* ---- terminal ---- */
 let amt=0, memoText='', dismissed=null;
@@ -1581,13 +2074,17 @@ function drawPills(){
 }
 function handleState(s){
   skew=s.server_time-Date.now()/1000;
-  if(Array.isArray(s.cues)){if(lastCue>=0)s.cues.slice(-3).forEach(c=>SND.play(c.name));if(s.cue_last>=0)lastCue=s.cue_last}
+  if(Array.isArray(s.cues)){if(lastCue>=0)s.cues.slice(-3).forEach(c=>SND.play(c.name,c.info));if(s.cue_last>=0)lastCue=s.cue_last}
   const c=s.charge;
   if(prevCharge&&c&&prevCharge.id===c.id&&['pending','need_pin'].includes(prevCharge.status)&&c.status!==prevCharge.status){
     if(c.status==='approved')toast(`${c.holder||'Customer'} paid ${money(c.amount)}`,'ok');
     else if(c.status==='declined')toast(`Declined: ${c.reason||''}`,'bad');
   }
-  prevCharge=c;S=s;drawPills();
+  prevCharge=c;
+  const ie=s.item_enroll;
+  if(prevIE&&!ie){const it=s.items.find(i=>i.id===prevIE.id);if(it&&it.code&&it.code!==prevIE.code)toast('Tag linked to '+it.name,'ok')}
+  prevIE=ie?{id:ie.item_id,code:(s.items.find(i=>i.id===ie.item_id)||{}).code}:null;
+  S=s;drawPills();
   const v=V[view];v&&v.update&&v.update();refreshAccModal();
 }
 let busy=false;
@@ -1599,7 +2096,7 @@ function route(){
   const h=(location.hash||'#/overview').replace('#/','');view=V[h]?h:'overview';
   $$('#nav button,#tabbar button').forEach(b=>b.classList.toggle('on',b.dataset.go===view));
   $('#title').textContent=NAV.find(n=>n[0]===view)[1];
-  const el=$('#view');el.style.animation='none';el.offsetHeight;el.style.animation='';
+  const el=$('#view');el.style.animation='none';el.offsetHeight;el.style.animation='';el.onclick=null;
   V[view].mount(el);if(S&&V[view].update)V[view].update();
 }
 function showLogin(){authed=false;S=null;lastCue=-1;$('#app').hidden=true;$('#login').hidden=false;modals.splice(0).forEach(m=>m.remove());setTimeout(()=>$('#lpw').focus(),50)}
