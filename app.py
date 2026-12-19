@@ -1,0 +1,1504 @@
+# -*- coding: utf-8 -*-
+"""
+Orbit Pay - tap-to-pay + mini-bank control panel for ESP32 NFC readers and the
+4.0" ESP32-32E touchscreen payment terminal.
+
+Deploy on PythonAnywhere (https://www2322.pythonanywhere.com):
+  Web tab -> Add a new web app -> Flask -> point the source at this folder
+  WSGI file:   from app import app as application
+  Then change ADMIN_PASSWORD and DEVICE_KEY below (and in both .ino files).
+
+This is a play-money system for a hobby project. NFC card UIDs are not secret,
+so do not use it to move real money.
+"""
+import csv
+import hmac
+import io
+import json
+import os
+import re
+import secrets
+import sqlite3
+import time
+from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
+from functools import wraps
+
+from flask import Flask, Response, g, jsonify, request, session
+from werkzeug.security import check_password_hash, generate_password_hash
+
+# =============================== CONFIG ====================================
+ADMIN_PASSWORD = os.environ.get("ORBIT_ADMIN_PASSWORD", "orbit-admin")   # CHANGE ME
+DEVICE_KEY = os.environ.get("ORBIT_DEVICE_KEY", "orbit-device-key")      # CHANGE ME (same in the .ino files)
+
+ONLINE_SECS = 25        # a device counts as online if it was seen this recently
+RESULT_SECS = 5         # how long the terminal shows Approved / Declined
+MAX_PIN_TRIES = 3
+PIN_LOCK_SECS = 300
+ENROLL_SECS = 30        # how long "link a card" waits for a tap
+MAX_CENTS = 10_000_000  # $100,000 hard cap per amount
+DEFAULT_ADMIN_PW = "orbit-admin"
+DEFAULT_DEVICE_KEY = "orbit-device-key"
+# ===========================================================================
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "orbit.db")
+SECRET_PATH = os.path.join(BASE_DIR, ".orbit_secret")
+
+
+def _load_secret():
+    try:
+        with open(SECRET_PATH, "r") as f:
+            s = f.read().strip()
+            if s:
+                return s
+    except OSError:
+        pass
+    s = secrets.token_hex(32)
+    try:
+        with open(SECRET_PATH, "w") as f:
+            f.write(s)
+    except OSError:
+        pass
+    return s
+
+
+app = Flask(__name__)
+app.secret_key = _load_secret()
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    PERMANENT_SESSION_LIFETIME=60 * 60 * 12,
+)
+try:
+    app.json.sort_keys = False
+except Exception:
+    pass
+
+# ================================ DATABASE =================================
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS accounts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  uid TEXT UNIQUE,
+  pin_hash TEXT,
+  balance INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active',
+  failed_pins INTEGER NOT NULL DEFAULT 0,
+  locked_until INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS transactions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,
+  account_id INTEGER NOT NULL,
+  type TEXT NOT NULL,
+  amount INTEGER NOT NULL,
+  balance_after INTEGER NOT NULL,
+  memo TEXT DEFAULT '',
+  charge_id TEXT,
+  refunded INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_tx_ts ON transactions(ts);
+CREATE INDEX IF NOT EXISTS idx_tx_acc ON transactions(account_id);
+CREATE TABLE IF NOT EXISTS charges(
+  id TEXT PRIMARY KEY,
+  amount INTEGER NOT NULL,
+  memo TEXT DEFAULT '',
+  status TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  account_id INTEGER,
+  reason TEXT,
+  finished_at INTEGER,
+  balance_after INTEGER
+);
+CREATE TABLE IF NOT EXISTS devices(
+  id TEXT PRIMARY KEY, role TEXT, last_seen INTEGER, info TEXT
+);
+CREATE TABLE IF NOT EXISTS events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, kind TEXT, text TEXT
+);
+CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+"""
+
+
+def init_db():
+    c = sqlite3.connect(DB_PATH, timeout=15)
+    try:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.executescript(SCHEMA)
+        c.commit()
+    finally:
+        c.close()
+
+
+init_db()
+
+
+def db():
+    if "db" not in g:
+        c = sqlite3.connect(DB_PATH, timeout=15, isolation_level=None)
+        c.row_factory = sqlite3.Row
+        g.db = c
+    return g.db
+
+
+@app.teardown_appcontext
+def _close_db(_exc):
+    c = g.pop("db", None)
+    if c is not None:
+        c.close()
+
+
+@contextmanager
+def tx():
+    d = db()
+    d.execute("BEGIN IMMEDIATE")
+    try:
+        yield d
+        d.execute("COMMIT")
+    except BaseException:
+        d.execute("ROLLBACK")
+        raise
+
+
+def now():
+    return int(time.time())
+
+
+def get_kv(k, default=None):
+    r = db().execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
+    return r["v"] if r and r["v"] not in (None, "") else default
+
+
+def set_kv(k, v):
+    db().execute(
+        "INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+        (k, v),
+    )
+
+
+def log_event(kind, text):
+    d = db()
+    d.execute("INSERT INTO events(ts,kind,text) VALUES(?,?,?)", (now(), kind, text))
+    d.execute("DELETE FROM events WHERE id < (SELECT MAX(id) FROM events) - 300")
+
+
+# ================================ HELPERS ==================================
+class Bad(Exception):
+    def __init__(self, msg, code=400):
+        super().__init__(msg)
+        self.msg, self.code = msg, code
+
+
+@app.errorhandler(Bad)
+def _bad(e):
+    return jsonify(error=e.msg), e.code
+
+
+def to_cents(v, allow_zero=False):
+    try:
+        c = int((Decimal(str(v).replace("$", "").replace(",", "").strip()) * 100).quantize(Decimal("1")))
+    except (InvalidOperation, ValueError, TypeError):
+        raise Bad("Enter a valid amount")
+    if c < 0 or (c == 0 and not allow_zero):
+        raise Bad("Amount must be greater than zero")
+    if c > MAX_CENTS:
+        raise Bad("Amount is too large")
+    return c
+
+
+def uid_norm(s):
+    s = re.sub(r"[^0-9A-Fa-f]", "", str(s or "")).upper()
+    return s if 8 <= len(s) <= 20 and len(s) % 2 == 0 else ""
+
+
+def mask_uid(u):
+    return "\u2022\u2022\u2022\u2022 " + u[-4:] if u else None
+
+
+def money(c):
+    return ("-" if c < 0 else "") + "${:,.2f}".format(abs(c) / 100)
+
+
+def admin_required(f):
+    @wraps(f)
+    def w(*a, **k):
+        if not session.get("admin"):
+            return jsonify(error="unauthorized"), 401
+        return f(*a, **k)
+    return w
+
+
+def device_required(f):
+    @wraps(f)
+    def w(*a, **k):
+        key = request.headers.get("X-Device-Key") or request.args.get("key") or ""
+        if not hmac.compare_digest(key.encode("utf-8"), DEVICE_KEY.encode("utf-8")):
+            return jsonify(error="bad device key"), 401
+        return f(*a, **k)
+    return w
+
+
+def touch_device(dev_id, role, info=None):
+    d, t = db(), now()
+    row = d.execute("SELECT last_seen FROM devices WHERE id=?", (dev_id,)).fetchone()
+    info_s = json.dumps(info) if info else None
+    if row and t - row["last_seen"] < 5 and not info_s:
+        return
+    if row:
+        d.execute(
+            "UPDATE devices SET last_seen=?, role=?, info=COALESCE(?,info) WHERE id=?",
+            (t, role, info_s, dev_id),
+        )
+    else:
+        d.execute("INSERT INTO devices(id,role,last_seen,info) VALUES(?,?,?,?)", (dev_id, role, t, info_s))
+
+
+def get_settings():
+    try:
+        timeout = max(15, min(300, int(get_kv("timeout", 60))))
+    except ValueError:
+        timeout = 60
+    return {"merchant": get_kv("merchant", "Orbit Pay"), "timeout": timeout}
+
+
+def acc_json(r):
+    return {
+        "id": r["id"], "name": r["name"], "uid": r["uid"], "uid_masked": mask_uid(r["uid"]),
+        "has_pin": bool(r["pin_hash"]), "balance": r["balance"], "status": r["status"],
+        "locked": r["locked_until"] > now(), "grad": r["id"] % 6, "created_at": r["created_at"],
+    }
+
+
+def apply_balance(c, acc_id, delta, typ, memo="", charge_id=None):
+    row = c.execute("SELECT balance FROM accounts WHERE id=?", (acc_id,)).fetchone()
+    nb = row["balance"] + delta
+    c.execute("UPDATE accounts SET balance=? WHERE id=?", (nb, acc_id))
+    cur = c.execute(
+        "INSERT INTO transactions(ts,account_id,type,amount,balance_after,memo,charge_id) VALUES(?,?,?,?,?,?,?)",
+        (now(), acc_id, typ, delta, nb, memo, charge_id),
+    )
+    return cur.lastrowid, nb
+
+
+# ---- flash messages (short banners on the terminal) ----
+def set_flash(kind, msg, secs=3):
+    set_kv("flash", json.dumps({"id": int(time.time() * 1000) % 2147483000, "kind": kind, "msg": msg, "until": time.time() + secs}))
+
+
+def get_flash():
+    try:
+        f = json.loads(get_kv("flash", "null"))
+    except ValueError:
+        return None
+    if f and f["until"] > time.time():
+        return {"id": f["id"], "kind": f["kind"], "msg": f["msg"]}
+    return None
+
+
+# ---- enrollment ("link a card") ----
+def start_enroll(account_id):
+    set_kv("enroll", json.dumps({"account_id": account_id, "until": now() + ENROLL_SECS}))
+
+
+def get_enroll():
+    try:
+        e = json.loads(get_kv("enroll", "null"))
+    except ValueError:
+        return None
+    if e and e["until"] > now():
+        return e
+    return None
+
+
+# ---- charges ----
+def expire_charges():
+    t = now()
+    db().execute(
+        "UPDATE charges SET status='expired', reason='Timed out', finished_at=? "
+        "WHERE status IN ('pending','need_pin') AND expires_at<?", (t, t))
+
+
+def active_charge():
+    expire_charges()
+    return db().execute(
+        "SELECT * FROM charges WHERE status IN ('pending','need_pin') ORDER BY created_at DESC LIMIT 1"
+    ).fetchone()
+
+
+def finish_charge(c, cid, status, reason=None, account_id=None, balance_after=None):
+    c.execute(
+        "UPDATE charges SET status=?, reason=?, account_id=COALESCE(?,account_id), finished_at=?, balance_after=? WHERE id=?",
+        (status, reason, account_id, now(), balance_after, cid))
+
+
+def settle(cid, acc_id):
+    """Take the money. Returns (status, reason, balance_after)."""
+    with tx() as c:
+        ch = c.execute("SELECT * FROM charges WHERE id=?", (cid,)).fetchone()
+        if not ch or ch["status"] not in ("pending", "need_pin"):
+            return ("gone", None, None)
+        acc = c.execute("SELECT * FROM accounts WHERE id=?", (acc_id,)).fetchone()
+        if not acc or acc["status"] != "active":
+            res = ("declined", "Card is frozen", None)
+        elif acc["balance"] < ch["amount"]:
+            res = ("declined", "Insufficient funds", acc["balance"])
+        else:
+            _, nb = apply_balance(c, acc_id, -ch["amount"], "payment", ch["memo"] or "Card payment", cid)
+            res = ("approved", None, nb)
+        finish_charge(c, cid, res[0], res[1], acc_id, res[2])
+    name = acc["name"] if acc else "Unknown"
+    if res[0] == "approved":
+        log_event("payment", f"{name} paid {money(ch['amount'])}")
+    else:
+        log_event("declined", f"{name} declined ({res[1]}) {money(ch['amount'])}")
+    return res
+
+
+def terminal_view():
+    d, t = db(), now()
+    s = get_settings()
+    v = {"merchant": s["merchant"], "mode": "idle", "pin_len": 4}
+    fl = get_flash()
+    if fl:
+        v["flash"] = fl
+    ch = active_charge()
+    if ch:
+        v.update(
+            mode="pin" if ch["status"] == "need_pin" else "charge",
+            charge_id=ch["id"], amount=ch["amount"], memo=ch["memo"] or "",
+            expires_in=max(0, ch["expires_at"] - t), total=max(1, ch["expires_at"] - ch["created_at"]),
+        )
+        if ch["status"] == "need_pin":
+            a = d.execute("SELECT name, failed_pins FROM accounts WHERE id=?", (ch["account_id"],)).fetchone()
+            v["holder"] = a["name"] if a else ""
+            v["attempts_left"] = MAX_PIN_TRIES - (a["failed_pins"] if a else 0)
+        return v
+    fin = d.execute(
+        "SELECT c.*, a.name AS aname FROM charges c LEFT JOIN accounts a ON a.id=c.account_id "
+        "WHERE c.status IN ('approved','declined','cancelled','expired') AND c.finished_at>=? "
+        "ORDER BY c.finished_at DESC LIMIT 1", (t - RESULT_SECS,)).fetchone()
+    if fin:
+        ok = fin["status"] == "approved"
+        title = {"approved": "Approved", "declined": "Declined", "cancelled": "Cancelled", "expired": "Timed out"}[fin["status"]]
+        sub = fin["reason"] or ("Thank you" if ok else "Payment not completed")
+        v.update(mode="result", result={
+            "id": fin["id"], "ok": ok, "title": title, "sub": sub, "amount": fin["amount"],
+            "holder": fin["aname"] or "", "balance": fin["balance_after"] if ok else None,
+        })
+    return v
+
+
+# ================================== AUTH ===================================
+_attempts = {}
+
+
+@app.get("/api/session")
+def api_session():
+    return jsonify(authed=bool(session.get("admin")))
+
+
+@app.post("/api/login")
+def api_login():
+    ip = request.headers.get("X-Real-IP") or request.remote_addr or "?"
+    rec = _attempts.get(ip, [0, time.time()])
+    if time.time() - rec[1] > 600:
+        rec = [0, time.time()]
+    if rec[0] >= 8:
+        return jsonify(error="Too many attempts. Try again in a few minutes."), 429
+    pw = str((request.get_json(silent=True) or {}).get("password", ""))
+    if hmac.compare_digest(pw.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8")):
+        session.clear()
+        session["admin"] = True
+        session.permanent = True
+        _attempts.pop(ip, None)
+        return jsonify(ok=True)
+    rec[0] += 1
+    _attempts[ip] = rec
+    return jsonify(error="Wrong password"), 401
+
+
+@app.post("/api/logout")
+def api_logout():
+    session.clear()
+    return jsonify(ok=True)
+
+
+@app.get("/healthz")
+def healthz():
+    return jsonify(ok=True, time=now())
+
+
+@app.after_request
+def _headers(resp):
+    if request.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store"
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    return resp
+
+
+# ============================ ADMIN: DASHBOARD =============================
+def tx_json(r):
+    return {
+        "id": r["id"], "ts": r["ts"], "type": r["type"], "amount": r["amount"],
+        "balance_after": r["balance_after"], "memo": r["memo"] or "",
+        "account_id": r["account_id"], "account_name": r["account_name"] or "Closed account",
+        "refunded": bool(r["refunded"]),
+    }
+
+
+TX_SELECT = ("SELECT t.*, a.name AS account_name FROM transactions t "
+             "LEFT JOIN accounts a ON a.id=t.account_id")
+
+
+@app.get("/api/state")
+@admin_required
+def api_state():
+    d, t = db(), now()
+    tz = int(request.args.get("tz", 0) or 0)  # JS getTimezoneOffset(): minutes, UTC minus local
+    local = t - tz * 60
+    day0 = local - local % 86400 + tz * 60
+    days = []
+    for i in range(7):
+        a, b = day0 - (6 - i) * 86400, day0 - (6 - i) * 86400 + 86400
+        r = d.execute("SELECT COALESCE(SUM(-amount),0) s, COUNT(*) n FROM transactions "
+                      "WHERE type='payment' AND ts>=? AND ts<?", (a, b)).fetchone()
+        days.append({"start": a, "cents": r["s"], "count": r["n"]})
+    accounts = [acc_json(r) for r in d.execute(
+        "SELECT * FROM accounts WHERE status!='closed' ORDER BY id DESC")]
+    stats = {
+        "total_balance": sum(a["balance"] for a in accounts),
+        "volume_today": days[-1]["cents"], "payments_today": days[-1]["count"],
+        "accounts": len(accounts), "frozen": sum(1 for a in accounts if a["status"] == "frozen"),
+        "volume_7d": days,
+    }
+    devices = []
+    for r in d.execute("SELECT * FROM devices ORDER BY role, id"):
+        try:
+            info = json.loads(r["info"]) if r["info"] else {}
+        except ValueError:
+            info = {}
+        devices.append({"id": r["id"], "role": r["role"], "last_seen": r["last_seen"],
+                        "online": t - r["last_seen"] <= ONLINE_SECS, "info": info})
+    ch = d.execute("SELECT c.*, a.name AS aname FROM charges c LEFT JOIN accounts a ON a.id=c.account_id "
+                   "ORDER BY c.created_at DESC LIMIT 1").fetchone()
+    expire_charges()
+    ch = d.execute("SELECT c.*, a.name AS aname FROM charges c LEFT JOIN accounts a ON a.id=c.account_id "
+                   "ORDER BY c.created_at DESC LIMIT 1").fetchone()
+    charge = None
+    if ch:
+        charge = {"id": ch["id"], "amount": ch["amount"], "memo": ch["memo"] or "", "status": ch["status"],
+                  "reason": ch["reason"], "holder": ch["aname"], "balance_after": ch["balance_after"],
+                  "created_at": ch["created_at"], "finished_at": ch["finished_at"],
+                  "expires_in": max(0, ch["expires_at"] - t) if ch["status"] in ("pending", "need_pin") else 0}
+    en = get_enroll()
+    try:
+        lt = json.loads(get_kv("last_tap", "null"))
+    except ValueError:
+        lt = None
+    if lt:
+        a = d.execute("SELECT name FROM accounts WHERE uid=?", (lt["uid"],)).fetchone()
+        lt = {"uid_masked": mask_uid(lt["uid"]), "ts": lt["ts"], "name": a["name"] if a else None}
+    recent = [tx_json(r) for r in d.execute(TX_SELECT + " ORDER BY t.id DESC LIMIT 8")]
+    last_id = d.execute("SELECT COALESCE(MAX(id),0) m FROM transactions").fetchone()["m"]
+    events = [dict(r) for r in d.execute("SELECT ts,kind,text FROM events ORDER BY id DESC LIMIT 14")]
+    return jsonify(
+        server_time=t, stats=stats, devices=devices, terminal=terminal_view(), charge=charge,
+        enroll={"account_id": en["account_id"], "expires_in": en["until"] - t} if en else None,
+        last_tap=lt, recent=recent, last_txn_id=last_id, events=events, accounts=accounts,
+        settings=get_settings(),
+    )
+
+
+# ============================ ADMIN: ACCOUNTS ==============================
+def need_account(aid):
+    r = db().execute("SELECT * FROM accounts WHERE id=? AND status!='closed'", (aid,)).fetchone()
+    if not r:
+        raise Bad("Account not found", 404)
+    return r
+
+
+@app.get("/api/accounts")
+@admin_required
+def accounts_list():
+    return jsonify([acc_json(r) for r in db().execute(
+        "SELECT * FROM accounts WHERE status!='closed' ORDER BY id DESC")])
+
+
+@app.post("/api/accounts")
+@admin_required
+def accounts_create():
+    j = request.get_json(silent=True) or {}
+    name = str(j.get("name") or "").strip()[:40]
+    if not name:
+        raise Bad("Name is required")
+    bal = to_cents(j["balance"], allow_zero=True) if j.get("balance") not in (None, "") else 0
+    pin = str(j.get("pin") or "")
+    if pin and not re.fullmatch(r"\d{4}", pin):
+        raise Bad("PIN must be exactly 4 digits")
+    with tx() as c:
+        cur = c.execute("INSERT INTO accounts(name,pin_hash,balance,created_at) VALUES(?,?,0,?)",
+                        (name, generate_password_hash(pin, method="pbkdf2:sha256:150000") if pin else None, now()))
+        aid = cur.lastrowid
+        if bal > 0:
+            apply_balance(c, aid, bal, "topup", "Opening balance")
+    if j.get("enroll"):
+        start_enroll(aid)
+    log_event("account", f"Account created: {name}")
+    return jsonify(id=aid)
+
+
+@app.patch("/api/accounts/<int:aid>")
+@admin_required
+def accounts_patch(aid):
+    a = need_account(aid)
+    j = request.get_json(silent=True) or {}
+    d = db()
+    if "name" in j:
+        n = str(j["name"]).strip()[:40]
+        if not n:
+            raise Bad("Name is required")
+        d.execute("UPDATE accounts SET name=? WHERE id=?", (n, aid))
+    if "status" in j:
+        if j["status"] not in ("active", "frozen"):
+            raise Bad("Bad status")
+        d.execute("UPDATE accounts SET status=?, failed_pins=0, locked_until=0 WHERE id=?", (j["status"], aid))
+        log_event("account", f"{a['name']} {'frozen' if j['status'] == 'frozen' else 'unfrozen'}")
+    if "pin" in j:
+        pin = str(j["pin"] or "")
+        if pin and not re.fullmatch(r"\d{4}", pin):
+            raise Bad("PIN must be exactly 4 digits")
+        d.execute("UPDATE accounts SET pin_hash=?, failed_pins=0, locked_until=0 WHERE id=?",
+                  (generate_password_hash(pin, method="pbkdf2:sha256:150000") if pin else None, aid))
+        log_event("account", f"PIN {'set' if pin else 'removed'} for {a['name']}")
+    return jsonify(ok=True)
+
+
+@app.post("/api/accounts/<int:aid>/adjust")
+@admin_required
+def accounts_adjust(aid):
+    a = need_account(aid)
+    j = request.get_json(silent=True) or {}
+    amt = to_cents(j.get("amount"))
+    memo = str(j.get("memo") or "")[:60]
+    kind = j.get("kind")
+    with tx() as c:
+        cur = c.execute("SELECT balance FROM accounts WHERE id=?", (aid,)).fetchone()["balance"]
+        if kind == "topup":
+            apply_balance(c, aid, amt, "topup", memo or "Top-up")
+        elif kind == "withdraw":
+            if cur < amt:
+                raise Bad("Not enough balance")
+            apply_balance(c, aid, -amt, "withdrawal", memo or "Cash withdrawal")
+        else:
+            raise Bad("Bad request")
+    log_event("adjust", f"{a['name']}: {'+' if kind == 'topup' else '-'}{money(amt)}")
+    return jsonify(ok=True)
+
+
+@app.post("/api/accounts/<int:aid>/unlink")
+@admin_required
+def accounts_unlink(aid):
+    a = need_account(aid)
+    db().execute("UPDATE accounts SET uid=NULL WHERE id=?", (aid,))
+    log_event("account", f"Card unlinked from {a['name']}")
+    return jsonify(ok=True)
+
+
+@app.delete("/api/accounts/<int:aid>")
+@admin_required
+def accounts_delete(aid):
+    a = need_account(aid)
+    db().execute("UPDATE accounts SET status='closed', uid=NULL, pin_hash=NULL WHERE id=?", (aid,))
+    log_event("account", f"Account closed: {a['name']}")
+    return jsonify(ok=True)
+
+
+@app.post("/api/enroll")
+@admin_required
+def enroll_start():
+    j = request.get_json(silent=True) or {}
+    need_account(int(j.get("account_id", 0)))
+    start_enroll(int(j["account_id"]))
+    return jsonify(ok=True, seconds=ENROLL_SECS)
+
+
+@app.delete("/api/enroll")
+@admin_required
+def enroll_cancel():
+    set_kv("enroll", "")
+    return jsonify(ok=True)
+
+
+# ============================ ADMIN: CHARGES ===============================
+@app.post("/api/charges")
+@admin_required
+def charge_create():
+    j = request.get_json(silent=True) or {}
+    amt = to_cents(j.get("amount"))
+    memo = str(j.get("memo") or "").strip()[:40]
+    t = now()
+    cid = secrets.token_hex(4)
+    with tx() as c:
+        c.execute("UPDATE charges SET status='cancelled', reason='Replaced by a new charge', finished_at=? "
+                  "WHERE status IN ('pending','need_pin')", (t,))
+        c.execute("INSERT INTO charges(id,amount,memo,status,created_at,expires_at) VALUES(?,?,?,?,?,?)",
+                  (cid, amt, memo, "pending", t, t + get_settings()["timeout"]))
+    set_kv("flash", "")
+    log_event("charge", f"Charge {money(amt)} sent to terminal" + (f" - {memo}" if memo else ""))
+    return jsonify(id=cid)
+
+
+@app.post("/api/charges/<cid>/cancel")
+@admin_required
+def charge_cancel(cid):
+    with tx() as c:
+        c.execute("UPDATE charges SET status='cancelled', reason='Cancelled', finished_at=? "
+                  "WHERE id=? AND status IN ('pending','need_pin')", (now(), cid))
+    log_event("cancel", "Charge cancelled")
+    return jsonify(ok=True)
+
+
+# ========================== ADMIN: TRANSACTIONS ============================
+def _tx_query(limit):
+    where, args = [], []
+    t = request.args.get("type")
+    if t:
+        where.append("t.type=?")
+        args.append(t)
+    aid = request.args.get("account_id")
+    if aid:
+        where.append("t.account_id=?")
+        args.append(int(aid))
+    q = (request.args.get("q") or "").strip()
+    if q:
+        where.append("(a.name LIKE ? OR t.memo LIKE ?)")
+        args += [f"%{q}%", f"%{q}%"]
+    sql = TX_SELECT + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY t.id DESC LIMIT ?"
+    return db().execute(sql, args + [limit]).fetchall()
+
+
+@app.get("/api/transactions")
+@admin_required
+def tx_list():
+    limit = max(1, min(int(request.args.get("limit", 150)), 1000))
+    return jsonify([tx_json(r) for r in _tx_query(limit)])
+
+
+@app.get("/api/transactions.csv")
+@admin_required
+def tx_csv():
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["id", "time_utc", "account", "type", "amount", "balance_after", "memo"])
+    for r in _tx_query(10000):
+        w.writerow([r["id"], time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(r["ts"])), r["account_name"] or "",
+                    r["type"], f"{r['amount'] / 100:.2f}", f"{r['balance_after'] / 100:.2f}", r["memo"] or ""])
+    return Response(out.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": "attachment; filename=orbit-transactions.csv"})
+
+
+@app.post("/api/transactions/<int:tid>/refund")
+@admin_required
+def tx_refund(tid):
+    with tx() as c:
+        t = c.execute("SELECT * FROM transactions WHERE id=?", (tid,)).fetchone()
+        if not t or t["type"] != "payment":
+            raise Bad("Only payments can be refunded")
+        if t["refunded"]:
+            raise Bad("Already refunded")
+        c.execute("UPDATE transactions SET refunded=1 WHERE id=?", (tid,))
+        apply_balance(c, t["account_id"], -t["amount"], "refund", f"Refund of #{tid}")
+    log_event("refund", f"Refunded {money(-t['amount'])}")
+    return jsonify(ok=True)
+
+
+# ============================ ADMIN: SETTINGS ==============================
+@app.get("/api/settings")
+@admin_required
+def settings_get():
+    warns = []
+    if ADMIN_PASSWORD == DEFAULT_ADMIN_PW:
+        warns.append("You are still using the default admin password. Change ADMIN_PASSWORD in app.py.")
+    if DEVICE_KEY == DEFAULT_DEVICE_KEY:
+        warns.append("You are still using the default device key. Change DEVICE_KEY in app.py and in both .ino files.")
+    s = get_settings()
+    s.update(server_host=request.host, device_key=DEVICE_KEY, warnings=warns)
+    return jsonify(s)
+
+
+@app.post("/api/settings")
+@admin_required
+def settings_set():
+    j = request.get_json(silent=True) or {}
+    if "merchant" in j:
+        m = str(j["merchant"]).strip()[:24]
+        if not m:
+            raise Bad("Merchant name can't be empty")
+        set_kv("merchant", m)
+    if "timeout" in j:
+        set_kv("timeout", str(max(15, min(300, int(j["timeout"])))))
+    return jsonify(ok=True)
+
+
+# ============================== DEVICE API =================================
+@app.get("/api/ping")
+@device_required
+def dev_ping():
+    role = request.args.get("role", "reader")
+    info = {k: request.args.get(k) for k in ("rssi", "fw", "ip") if request.args.get(k)}
+    touch_device(request.args.get("id", f"{role}-1"), role, info or None)
+    return jsonify(ok=True, time=now())
+
+
+@app.post("/api/tap")
+@device_required
+def dev_tap():
+    j = request.get_json(silent=True) or {}
+    uid = uid_norm(j.get("uid"))
+    if not uid:
+        raise Bad("bad uid")
+    touch_device(str(j.get("device") or "reader-1")[:24], "reader")
+    d = db()
+    set_kv("last_tap", json.dumps({"uid": uid, "ts": now()}))
+
+    # 1) linking a card to an account?
+    en = get_enroll()
+    if en:
+        other = d.execute("SELECT name FROM accounts WHERE uid=? AND id!=? AND status!='closed'",
+                          (uid, en["account_id"])).fetchone()
+        if other:
+            log_event("tap_unknown", f"Card already linked to {other['name']}")
+            return jsonify(result="duplicate", name=other["name"])
+        acc = d.execute("SELECT * FROM accounts WHERE id=? AND status!='closed'", (en["account_id"],)).fetchone()
+        if acc:
+            d.execute("UPDATE accounts SET uid=? WHERE id=?", (uid, acc["id"]))
+            set_kv("enroll", "")
+            log_event("enroll", f"Card {mask_uid(uid)} linked to {acc['name']}")
+            return jsonify(result="enrolled", name=acc["name"])
+        set_kv("enroll", "")
+
+    acc = d.execute("SELECT * FROM accounts WHERE uid=? AND status!='closed'", (uid,)).fetchone()
+    ch = active_charge()
+    if not acc:
+        log_event("tap_unknown", f"Unknown card {mask_uid(uid)}")
+        if ch:
+            set_flash("error", "Card not recognised")
+        return jsonify(result="unknown")
+    if not ch:
+        log_event("tap", f"{acc['name']} tapped their card")
+        return jsonify(result="known", name=acc["name"])
+
+    # 2) a charge is waiting
+    if acc["status"] != "active":
+        with tx() as c:
+            finish_charge(c, ch["id"], "declined", "Card is frozen", acc["id"])
+        log_event("declined", f"{acc['name']} declined (frozen)")
+        return jsonify(result="declined", reason="Card is frozen", name=acc["name"])
+    if acc["locked_until"] > now():
+        with tx() as c:
+            finish_charge(c, ch["id"], "declined", "PIN locked, try later", acc["id"])
+        log_event("declined", f"{acc['name']} declined (PIN locked)")
+        return jsonify(result="declined", reason="PIN locked", name=acc["name"])
+    if ch["status"] == "need_pin" and ch["account_id"] == acc["id"]:
+        return jsonify(result="pin", name=acc["name"])
+    if acc["pin_hash"]:
+        d.execute("UPDATE charges SET status='need_pin', account_id=? WHERE id=?", (acc["id"], ch["id"]))
+        d.execute("UPDATE accounts SET failed_pins=0 WHERE id=? AND locked_until<?", (acc["id"], now()))
+        log_event("pin", f"{acc['name']} tapped - waiting for PIN")
+        return jsonify(result="pin", name=acc["name"])
+    status, reason, bal = settle(ch["id"], acc["id"])
+    return jsonify(result=status, reason=reason, name=acc["name"], balance=bal)
+
+
+@app.get("/api/terminal/state")
+@device_required
+def dev_terminal_state():
+    touch_device(request.args.get("id", "terminal-1"), "terminal")
+    return jsonify(terminal_view())
+
+
+@app.post("/api/terminal/pin")
+@device_required
+def dev_terminal_pin():
+    j = request.get_json(silent=True) or {}
+    pin = str(j.get("pin") or "")
+    ch = active_charge()
+    if not ch or ch["status"] != "need_pin" or ch["id"] != j.get("charge_id"):
+        return jsonify(ok=False, status="none")
+    acc = db().execute("SELECT * FROM accounts WHERE id=?", (ch["account_id"],)).fetchone()
+    if not acc or not acc["pin_hash"]:
+        return jsonify(ok=False, status="none")
+    if acc["locked_until"] > now():
+        with tx() as c:
+            finish_charge(c, ch["id"], "declined", "PIN locked, try later", acc["id"])
+        return jsonify(ok=False, status="declined")
+    if re.fullmatch(r"\d{4}", pin) and check_password_hash(acc["pin_hash"], pin):
+        db().execute("UPDATE accounts SET failed_pins=0, locked_until=0 WHERE id=?", (acc["id"],))
+        status, _r, _b = settle(ch["id"], acc["id"])
+        return jsonify(ok=status == "approved", status=status)
+    fails = acc["failed_pins"] + 1
+    if fails >= MAX_PIN_TRIES:
+        db().execute("UPDATE accounts SET failed_pins=0, locked_until=? WHERE id=?", (now() + PIN_LOCK_SECS, acc["id"]))
+        with tx() as c:
+            finish_charge(c, ch["id"], "declined", "Too many wrong PINs", acc["id"])
+        log_event("declined", f"{acc['name']} locked after wrong PINs")
+        return jsonify(ok=False, status="declined")
+    db().execute("UPDATE accounts SET failed_pins=? WHERE id=?", (fails, acc["id"]))
+    left = MAX_PIN_TRIES - fails
+    set_flash("error", f"Wrong PIN - {left} {'try' if left == 1 else 'tries'} left")
+    log_event("pin", f"Wrong PIN for {acc['name']}")
+    return jsonify(ok=False, status="wrong", attempts_left=left)
+
+
+@app.post("/api/terminal/cancel")
+@device_required
+def dev_terminal_cancel():
+    j = request.get_json(silent=True) or {}
+    with tx() as c:
+        c.execute("UPDATE charges SET status='cancelled', reason='Cancelled at terminal', finished_at=? "
+                  "WHERE id=? AND status IN ('pending','need_pin')", (now(), j.get("charge_id")))
+    log_event("cancel", "Charge cancelled at the terminal")
+    return jsonify(ok=True)
+
+
+# ============================== FRONT END ==================================
+@app.get("/")
+def index():
+    return Response(PAGE, mimetype="text/html", headers={"Cache-Control": "no-cache"})
+
+
+PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#070b16">
+<title>Orbit Pay</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%237c6cff'/%3E%3Cstop offset='1' stop-color='%2322d3ee'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Ccircle cx='32' cy='32' r='11' fill='none' stroke='white' stroke-width='5'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
+<style>
+:root{--bg:#070b16;--card:rgba(255,255,255,.045);--card2:rgba(255,255,255,.07);--line:rgba(255,255,255,.09);--text:#e9edf9;--mut:#8b95b5;--acc:#7c6cff;--acc2:#22d3ee;--ok:#34d399;--bad:#fb7185;--warn:#fbbf24;--r:18px}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{min-height:100%}
+body{font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased;font-size:15px;line-height:1.45;overflow-x:hidden}
+body:before{content:"";position:fixed;inset:0;z-index:-1;background:radial-gradient(1100px 600px at 8% -8%,rgba(124,108,255,.22),transparent 60%),radial-gradient(900px 520px at 100% 0,rgba(34,211,238,.13),transparent 55%),radial-gradient(900px 600px at 50% 125%,rgba(236,72,153,.09),transparent 60%)}
+button{font:inherit;color:inherit;cursor:pointer;border:0;background:none}
+input,select{font:inherit;color:inherit}
+[hidden]{display:none!important}
+.mut{color:var(--mut)}.ok{color:var(--ok)}.bad{color:var(--bad)}
+.ic{width:18px;height:18px;flex:none}
+.grad{background:linear-gradient(135deg,#fff,#b9b2ff 50%,var(--acc2));-webkit-background-clip:text;background-clip:text;color:transparent}
+
+/* ---------- layout ---------- */
+#app{display:grid;grid-template-columns:240px minmax(0,1fr);min-height:100vh}
+.side{position:sticky;top:0;height:100vh;padding:22px 16px;border-right:1px solid var(--line);display:flex;flex-direction:column;gap:4px;background:rgba(7,11,22,.55);backdrop-filter:blur(16px)}
+.brand{display:flex;align-items:center;gap:11px;font-weight:800;font-size:20px;letter-spacing:-.03em;padding:4px 10px 22px}
+.logo{width:36px;height:36px;border-radius:12px;background:linear-gradient(135deg,var(--acc),var(--acc2));display:grid;place-items:center;box-shadow:0 10px 28px rgba(124,108,255,.5)}
+.logo svg{width:20px;height:20px}
+.nav{display:flex;flex-direction:column;gap:4px}
+.nav button{display:flex;align-items:center;gap:12px;width:100%;padding:11px 13px;border-radius:13px;color:var(--mut);font-weight:600;transition:.18s;text-align:left}
+.nav button:hover{background:var(--card);color:var(--text)}
+.nav button.on{background:linear-gradient(135deg,rgba(124,108,255,.25),rgba(34,211,238,.1));color:#fff;box-shadow:inset 0 0 0 1px rgba(124,108,255,.4)}
+.side .sp{flex:1}
+.mini{font-size:12px;color:var(--mut);padding:0 12px 10px}
+main{padding:28px 34px 70px;max-width:1320px;width:100%}
+.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:24px;gap:14px;flex-wrap:wrap}
+.top h1{font-size:28px;letter-spacing:-.03em;font-weight:800}
+.pills{display:flex;gap:8px;flex-wrap:wrap}
+.pill{display:inline-flex;align-items:center;gap:8px;padding:7px 13px;border-radius:99px;background:var(--card);border:1px solid var(--line);font-size:12.5px;font-weight:600;color:var(--mut)}
+.dot{width:8px;height:8px;border-radius:50%;background:#64748b;display:inline-block;flex:none}
+.dot.on{background:var(--ok);box-shadow:0 0 0 4px rgba(52,211,153,.16);animation:beat 2s infinite}
+.dot.off{background:var(--bad)}
+.view{animation:rise .35s cubic-bezier(.2,.8,.2,1)}
+@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+@keyframes beat{50%{box-shadow:0 0 0 7px rgba(52,211,153,0)}}
+
+.panel{background:linear-gradient(180deg,rgba(255,255,255,.058),rgba(255,255,255,.024));border:1px solid var(--line);border-radius:var(--r);padding:20px;backdrop-filter:blur(10px)}
+.panel h3{font-size:14px;font-weight:700;letter-spacing:.01em}
+.ph{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;gap:10px}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:16px}
+.kpi{position:relative;overflow:hidden}
+.kpi .lab{font-size:12.5px;color:var(--mut);font-weight:600;display:flex;align-items:center;gap:8px}
+.kpi .val{font-size:30px;font-weight:800;letter-spacing:-.03em;margin-top:6px;font-variant-numeric:tabular-nums}
+.kpi:after{content:"";position:absolute;right:-30px;top:-30px;width:110px;height:110px;border-radius:50%;background:radial-gradient(circle,rgba(124,108,255,.28),transparent 70%)}
+.kpi:nth-child(2):after{background:radial-gradient(circle,rgba(34,211,238,.25),transparent 70%)}
+.kpi:nth-child(3):after{background:radial-gradient(circle,rgba(52,211,153,.22),transparent 70%)}
+.kpi:nth-child(4):after{background:radial-gradient(circle,rgba(236,72,153,.22),transparent 70%)}
+.grid2{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:16px;margin-bottom:16px}
+.cards-row{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:18px}
+
+/* ---------- buttons / forms ---------- */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:10px 16px;border-radius:12px;font-weight:700;background:var(--card2);border:1px solid var(--line);transition:.18s;white-space:nowrap}
+.btn:hover{background:rgba(255,255,255,.11);transform:translateY(-1px)}
+.btn.primary{background:linear-gradient(135deg,var(--acc),#5b8cff 60%,var(--acc2));border:0;box-shadow:0 10px 28px rgba(124,108,255,.38);color:#fff}
+.btn.primary:hover{filter:brightness(1.1)}
+.btn.danger{color:var(--bad)}
+.btn.sm{padding:7px 12px;font-size:13px;border-radius:10px}
+.btn.big{padding:16px 22px;font-size:16px;border-radius:15px;width:100%}
+.btn:disabled{opacity:.4;pointer-events:none}
+.fld{display:block;margin-bottom:14px}
+.fld span{display:block;font-size:12.5px;color:var(--mut);font-weight:600;margin-bottom:6px}
+.fld input,.search input,.memo{width:100%;padding:12px 14px;border-radius:12px;background:rgba(255,255,255,.05);border:1px solid var(--line);outline:0;transition:.15s}
+.fld input:focus,.search input:focus,.memo:focus{border-color:var(--acc);box-shadow:0 0 0 4px rgba(124,108,255,.18)}
+.chk{display:flex;align-items:center;gap:10px;font-size:14px;margin:6px 0 14px;color:var(--text)}
+.chk input{width:18px;height:18px;accent-color:var(--acc)}
+.search{position:relative;flex:1;min-width:200px;max-width:340px}
+.search .ic{position:absolute;left:13px;top:50%;transform:translateY(-50%);color:var(--mut)}
+.search input{padding-left:40px}
+.toolbar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:18px}
+.toolbar .sp{flex:1}
+.seg{display:inline-flex;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:3px;gap:2px;flex-wrap:wrap}
+.seg button{padding:7px 13px;border-radius:9px;font-size:13px;font-weight:700;color:var(--mut)}
+.seg button.on{background:var(--card2);color:#fff;box-shadow:inset 0 0 0 1px rgba(255,255,255,.1)}
+
+/* ---------- bank cards ---------- */
+.bcard{position:relative;aspect-ratio:1.586;border-radius:20px;padding:18px 20px;display:flex;flex-direction:column;justify-content:space-between;color:#fff;overflow:hidden;cursor:pointer;transition:transform .25s,box-shadow .25s;box-shadow:0 18px 40px rgba(0,0,0,.45)}
+.bcard:hover{transform:translateY(-5px) rotate(-.5deg);box-shadow:0 26px 50px rgba(0,0,0,.55)}
+.bcard:before{content:"";position:absolute;inset:0;background:radial-gradient(420px 210px at 92% -12%,rgba(255,255,255,.3),transparent 60%);pointer-events:none}
+.bcard:after{content:"";position:absolute;width:260px;height:260px;border-radius:50%;border:34px solid rgba(255,255,255,.06);right:-90px;bottom:-130px}
+.bcard .row{display:flex;justify-content:space-between;align-items:center}
+.bcard .chip{width:40px;height:29px;border-radius:7px;background:linear-gradient(135deg,#fde68a,#c99a1e);box-shadow:inset 0 0 0 1px rgba(0,0,0,.15)}
+.bcard .cl{opacity:.85}
+.bcard .bal{font-size:27px;font-weight:800;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.bcard .nm{font-weight:600;opacity:.92;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bcard .sm{font-size:12px;opacity:.8;letter-spacing:.08em;font-weight:600}
+.g0{background:linear-gradient(135deg,#6d5dfc,#3b82f6)}.g1{background:linear-gradient(135deg,#ec4899,#8b5cf6)}.g2{background:linear-gradient(135deg,#06b6d4,#3b82f6)}.g3{background:linear-gradient(135deg,#f59e0b,#ef4444)}.g4{background:linear-gradient(135deg,#10b981,#0ea5e9)}.g5{background:linear-gradient(135deg,#475569,#1e293b)}
+.bcard.frozen{filter:grayscale(.85) brightness(.78)}
+.add-card{border:2px dashed var(--line);background:transparent;box-shadow:none;color:var(--mut);align-items:center;justify-content:center;gap:10px;font-weight:700}
+.add-card:before,.add-card:after{display:none}
+.add-card:hover{color:#fff;border-color:var(--acc)}
+
+/* ---------- chart / feed ---------- */
+#chart svg{width:100%;height:auto;display:block;overflow:visible}
+.bar{transition:height .7s cubic-bezier(.2,.8,.2,1),y .7s cubic-bezier(.2,.8,.2,1)}
+.feed{display:flex;flex-direction:column;max-height:300px;overflow:auto;margin:0 -6px}
+.fi{display:flex;gap:12px;padding:10px 8px;border-radius:12px;align-items:flex-start;animation:rise .3s}
+.fi:hover{background:var(--card)}
+.fi .fd{width:9px;height:9px;border-radius:50%;margin-top:6px;background:var(--acc);flex:none}
+.fi .ft{flex:1;font-size:14px}.fi .fa{font-size:12px;color:var(--mut);white-space:nowrap}
+.fd.ok{background:var(--ok)}.fd.bad{background:var(--bad)}.fd.warn{background:var(--warn)}.fd.cy{background:var(--acc2)}.fd.mu{background:#64748b}
+.empty{color:var(--mut);text-align:center;padding:30px 10px;font-size:14px}
+
+/* ---------- tables ---------- */
+.twrap{overflow-x:auto}
+.tbl{width:100%;border-collapse:collapse;min-width:560px}
+.tbl th{text-align:left;color:var(--mut);font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;padding:10px 12px}
+.tbl td{padding:13px 12px;border-top:1px solid var(--line);font-size:14px;vertical-align:middle}
+.tbl tr:hover td{background:rgba(255,255,255,.02)}
+.tbl .r{text-align:right;font-variant-numeric:tabular-nums}
+.bdg{display:inline-block;padding:3px 10px;border-radius:99px;font-size:11.5px;font-weight:700;text-transform:capitalize}
+.b-payment{background:rgba(124,108,255,.18);color:#b9b1ff}.b-topup{background:rgba(52,211,153,.16);color:#6ee7b7}.b-withdrawal{background:rgba(251,191,36,.16);color:#fcd34d}.b-refund{background:rgba(34,211,238,.16);color:#67e8f9}
+.amt-neg{color:#fda4af}.amt-pos{color:#6ee7b7}
+
+/* ---------- POS / terminal ---------- */
+.tgrid{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:20px;align-items:start}
+.pos{position:relative}
+.pos-amt{font-size:60px;font-weight:800;letter-spacing:-.04em;text-align:center;padding:10px 0 4px;font-variant-numeric:tabular-nums}
+.pos-amt.zero{color:#4a5578}
+.chips{display:flex;gap:8px;justify-content:center;margin:6px 0 14px;flex-wrap:wrap}
+.chips button{padding:7px 14px;border-radius:99px;background:var(--card);border:1px solid var(--line);font-weight:700;font-size:13px;color:var(--mut);transition:.15s}
+.chips button:hover{color:#fff;border-color:var(--acc)}
+.keypad{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:14px 0}
+.keypad button{padding:17px 0;border-radius:15px;font-size:22px;font-weight:700;background:var(--card);border:1px solid var(--line);transition:.12s}
+.keypad button:hover{background:var(--card2)}
+.keypad button:active{transform:scale(.94);background:rgba(124,108,255,.25)}
+.lock{position:absolute;inset:-1px;border-radius:var(--r);background:rgba(8,12,26,.9);backdrop-filter:blur(8px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;padding:20px;z-index:3;animation:fade .25s}
+.lock .big-amt{font-size:48px;font-weight:800;letter-spacing:-.03em}
+.status-chip{padding:8px 16px;border-radius:99px;font-weight:700;font-size:14px;display:inline-flex;gap:9px;align-items:center}
+.sc-wait{background:rgba(124,108,255,.18);color:#c4bcff}.sc-ok{background:rgba(52,211,153,.18);color:#6ee7b7}.sc-bad{background:rgba(251,113,133,.18);color:#fda4af}
+.spin{width:14px;height:14px;border-radius:50%;border:2.5px solid currentColor;border-right-color:transparent;animation:rot .8s linear infinite}
+@keyframes rot{to{transform:rotate(360deg)}}
+
+.device{width:340px;max-width:100%;margin:0 auto;padding:13px;border-radius:40px;background:linear-gradient(160deg,#222c4e,#0a0f20);box-shadow:0 30px 70px rgba(0,0,0,.6),inset 0 0 0 1px rgba(255,255,255,.12),inset 0 2px 0 rgba(255,255,255,.1)}
+.dwrap{width:314px;height:471px;border-radius:26px;overflow:hidden;position:relative;background:#050914;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06)}
+.dscreen{position:absolute;left:0;top:0;width:320px;height:480px;transform:scale(.98125);transform-origin:0 0;background:linear-gradient(180deg,#0b1226,#070b16);display:flex;flex-direction:column;overflow:hidden}
+.ts-head{height:46px;display:flex;justify-content:space-between;align-items:center;padding:0 18px;font-size:13px;color:var(--mut);font-weight:700;letter-spacing:.02em;flex:none}
+.ts-head .dot{margin-right:6px}
+.ts-body{flex:1;display:flex;flex-direction:column;align-items:center;padding:10px 20px 18px;text-align:center}
+.ts-lab{font-size:12px;letter-spacing:.2em;color:var(--mut);font-weight:700;margin-top:6px}
+.ts-amt{font-size:58px;font-weight:800;letter-spacing:-.04em;line-height:1.1;margin-top:4px;font-variant-numeric:tabular-nums}
+.ts-memo{font-size:15px;color:var(--mut);height:22px;margin-top:2px}
+.ts-tap{font-size:20px;font-weight:700;margin-top:4px}
+.ts-bar{width:70%;height:5px;border-radius:5px;background:rgba(255,255,255,.1);margin-top:14px;overflow:hidden}
+.ts-bar i{display:block;height:100%;background:linear-gradient(90deg,var(--acc),var(--acc2));border-radius:5px;transition:width 1s linear}
+.ts-cancel{margin-top:auto;width:100%;padding:13px;border-radius:14px;border:1.5px solid rgba(255,255,255,.18);font-weight:700;color:var(--mut)}
+.ts-flash{position:absolute;left:16px;right:16px;top:52px;padding:12px;border-radius:14px;background:rgba(251,113,133,.95);color:#fff;font-weight:700;text-align:center;font-size:15px;animation:pop .3s}
+.waves{width:112px;height:112px;margin:14px 0 4px}
+.waves path{opacity:.2;animation:wv 1.8s infinite}
+.waves .w2{animation-delay:.22s}.waves .w3{animation-delay:.44s}
+@keyframes wv{0%,100%{opacity:.15}35%{opacity:1}}
+.ts-dots{display:flex;gap:16px;margin:16px 0 6px}
+.ts-dots i{width:18px;height:18px;border-radius:50%;border:2px solid rgba(255,255,255,.3)}
+.ts-kp{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;width:100%;margin-top:14px;opacity:.5}
+.ts-kp b{padding:12px 0;border-radius:12px;background:rgba(255,255,255,.07);font-size:20px}
+.ts-circle{width:128px;height:128px;border-radius:50%;display:grid;place-items:center;margin:30px 0 18px;animation:pop .5s cubic-bezier(.2,1.4,.3,1)}
+.ts-circle svg{width:66px;height:66px}
+.ts-circle.ok{background:radial-gradient(circle,#34d399,#059669);box-shadow:0 0 60px rgba(52,211,153,.5)}
+.ts-circle.no{background:radial-gradient(circle,#fb7185,#e11d48);box-shadow:0 0 60px rgba(251,113,133,.45)}
+.ts-title{font-size:32px;font-weight:800;letter-spacing:-.02em}
+.ts-sub{font-size:16px;color:var(--mut);margin-top:4px}
+.ts-idle-t{font-size:30px;font-weight:800;letter-spacing:-.02em;margin-top:4px}
+.dcap{text-align:center;color:var(--mut);font-size:12.5px;margin-top:14px}
+
+/* ---------- modal / toast ---------- */
+.overlay{position:fixed;inset:0;background:rgba(3,6,14,.72);backdrop-filter:blur(9px);display:grid;place-items:center;z-index:50;animation:fade .2s;padding:16px}
+.modal{width:min(520px,100%);max-height:92vh;overflow:auto;background:linear-gradient(180deg,#121b38,#0d1429);border:1px solid var(--line);border-radius:24px;padding:26px;animation:pop .28s cubic-bezier(.2,.9,.3,1.15);box-shadow:0 40px 90px rgba(0,0,0,.6)}
+.modal h2{font-size:21px;letter-spacing:-.02em;margin-bottom:6px}
+.modal>p{margin-bottom:16px;font-size:14px}
+.mact{display:flex;gap:10px;justify-content:flex-end;margin-top:8px}
+.mrow{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:16px 0}
+.enroll-box{display:flex;align-items:center;gap:14px;padding:16px;border-radius:16px;background:rgba(124,108,255,.12);border:1px solid rgba(124,108,255,.4);margin:14px 0}
+.ring{width:46px;height:46px;border-radius:50%;border:3px solid var(--acc);position:relative;flex:none}
+.ring:after{content:"";position:absolute;inset:-3px;border-radius:50%;border:3px solid var(--acc);animation:ping 1.4s infinite}
+@keyframes ping{from{transform:scale(1);opacity:.8}to{transform:scale(1.7);opacity:0}}
+@keyframes fade{from{opacity:0}}
+@keyframes pop{from{opacity:0;transform:scale(.92) translateY(10px)}}
+#toasts{position:fixed;right:20px;bottom:20px;display:flex;flex-direction:column;gap:10px;z-index:80;pointer-events:none}
+.toast{pointer-events:auto;min-width:240px;max-width:360px;padding:14px 16px;border-radius:14px;background:#141c38;border:1px solid var(--line);box-shadow:0 18px 40px rgba(0,0,0,.5);display:flex;gap:11px;align-items:center;font-weight:600;font-size:14px;animation:slidein .35s cubic-bezier(.2,.9,.3,1.2)}
+.toast.ok{border-color:rgba(52,211,153,.5)}.toast.bad{border-color:rgba(251,113,133,.5)}
+.toast.out{opacity:0;transform:translateX(20px);transition:.3s}
+@keyframes slidein{from{opacity:0;transform:translateX(30px)}}
+pre.code{background:rgba(0,0,0,.35);border:1px solid var(--line);border-radius:14px;padding:16px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;overflow:auto;color:#c7d2fe;position:relative;line-height:1.6}
+.warn-box{background:rgba(251,191,36,.1);border:1px solid rgba(251,191,36,.4);color:#fde68a;border-radius:14px;padding:12px 16px;font-size:14px;margin-bottom:14px}
+input[type=range]{width:100%;accent-color:var(--acc)}
+
+/* ---------- login ---------- */
+.login{min-height:100vh;display:grid;place-items:center;padding:20px;position:relative;overflow:hidden}
+.login .orb{position:absolute;border-radius:50%;border:1px solid rgba(124,108,255,.25);animation:spin 40s linear infinite}
+.login .orb:nth-child(1){width:520px;height:520px}.login .orb:nth-child(2){width:820px;height:820px;animation-duration:70s;animation-direction:reverse;border-color:rgba(34,211,238,.15)}.login .orb:nth-child(3){width:1180px;height:1180px;animation-duration:110s;border-color:rgba(255,255,255,.06)}
+.login .orb:before{content:"";position:absolute;top:-6px;left:50%;width:12px;height:12px;border-radius:50%;background:var(--acc2);box-shadow:0 0 24px var(--acc2)}
+@keyframes spin{to{transform:rotate(360deg)}}
+.lcard{position:relative;width:min(400px,100%);padding:34px;border-radius:26px;background:linear-gradient(180deg,rgba(255,255,255,.08),rgba(255,255,255,.03));border:1px solid var(--line);backdrop-filter:blur(18px);box-shadow:0 40px 90px rgba(0,0,0,.55);text-align:center}
+.lcard .logo{width:58px;height:58px;border-radius:19px;margin:0 auto 16px}.lcard .logo svg{width:30px;height:30px}
+.lcard h1{font-size:28px;letter-spacing:-.03em}
+.lcard p{margin:6px 0 24px}
+.lcard .fld{text-align:left}
+.lerr{color:var(--bad);font-size:13.5px;min-height:20px;margin-bottom:8px;font-weight:600}
+
+.tabbar{display:none;position:fixed;left:0;right:0;bottom:0;padding:8px 8px calc(8px + env(safe-area-inset-bottom));background:rgba(9,14,30,.88);backdrop-filter:blur(18px);border-top:1px solid var(--line);z-index:30;justify-content:space-around}
+.tabbar button{display:flex;flex-direction:column;align-items:center;gap:3px;font-size:10.5px;font-weight:700;color:var(--mut);padding:6px 10px;border-radius:12px}
+.tabbar button.on{color:#fff}.tabbar button.on .ic{color:var(--acc2)}
+
+@media(max-width:1100px){.tgrid{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(2,1fr)}.grid2{grid-template-columns:1fr}}
+@media(max-width:900px){#app{grid-template-columns:1fr}.side{display:none}.tabbar{display:flex}main{padding:20px 16px 100px}.top h1{font-size:24px}.kpi .val{font-size:25px}#toasts{left:16px;right:16px;bottom:84px}.toast{max-width:none}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute"><defs><linearGradient id="wg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c6cff"/><stop offset="1" stop-color="#22d3ee"/></linearGradient><linearGradient id="bg1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b7dff"/><stop offset="1" stop-color="#22d3ee" stop-opacity=".55"/></linearGradient></defs></svg>
+
+<div id="login" class="login" hidden>
+  <div class="orb"></div><div class="orb"></div><div class="orb"></div>
+  <form class="lcard" id="lform">
+    <div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="5"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2"/></svg></div>
+    <h1 class="grad">Orbit Pay</h1>
+    <p class="mut">Sign in to your payment dashboard</p>
+    <label class="fld"><span>Admin password</span><input id="lpw" type="password" autocomplete="current-password" placeholder="&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;" autofocus></label>
+    <div class="lerr" id="lerr"></div>
+    <button class="btn primary big">Sign in</button>
+  </form>
+</div>
+
+<div id="app" hidden>
+  <aside class="side">
+    <div class="brand"><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="5"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2"/></svg></div>Orbit Pay</div>
+    <nav class="nav" id="nav"></nav>
+    <div class="sp"></div>
+    <div class="mini" id="srvtxt"></div>
+    <button class="btn" id="logout"></button>
+  </aside>
+  <main>
+    <div class="top"><h1 id="title">Overview</h1><div class="pills" id="pills"></div></div>
+    <section id="view" class="view"></section>
+  </main>
+  <nav class="tabbar" id="tabbar"></nav>
+</div>
+<div id="toasts"></div>
+
+<script>
+(()=>{
+const $=(s,r=document)=>r.querySelector(s), $$=(s,r=document)=>[...r.querySelectorAll(s)];
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const money=c=>(c<0?'-':'')+'$'+(Math.abs(c)/100).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+const I={
+home:'<path d="M3 11l9-8 9 8v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z"/>',
+card:'<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/>',
+users:'<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>',
+list:'<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+sliders:'<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
+out:'<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>',
+plus:'<path d="M12 5v14M5 12h14"/>',
+x:'<path d="M18 6L6 18M6 6l12 12"/>',
+check:'<path d="M20 6L9 17l-5-5"/>',
+lock:'<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+trash:'<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/>',
+dl:'<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>',
+search:'<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',
+pause:'<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>',
+play:'<path d="M6 4l14 8-14 8z"/>',
+nfc:'<path d="M8.5 8.5a5 5 0 0 1 0 7M12 6a9 9 0 0 1 0 12M15.5 3.5a13 13 0 0 1 0 17"/>',
+undo:'<path d="M3 7v6h6M3 13a9 9 0 1 0 3-7.7L3 8"/>',
+copy:'<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+up:'<path d="M12 19V5M5 12l7-7 7 7"/>',down:'<path d="M12 5v14M19 12l-7 7-7-7"/>',
+wallet:'<path d="M20 12V8a2 2 0 0 0-2-2H5a2 2 0 0 1 0-4h13M3 6v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/><path d="M17 14h.01"/>',
+bolt:'<path d="M13 2L3 14h9l-1 8 10-12h-9z"/>',
+cal:'<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>'
+};
+const ic=(n,c='')=>`<svg class="ic ${c}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${I[n]}</svg>`;
+
+let S=null, authed=false, view='overview', skew=0, prevCharge=null;
+const NAV=[['overview','Overview','home'],['terminal','Terminal','card'],['accounts','Accounts','users'],['transactions','Transactions','list'],['settings','Settings','sliders']];
+
+/* ---------- api ---------- */
+async function api(path,opt={}){
+  const o={method:opt.method||'GET',headers:{},credentials:'same-origin'};
+  if(opt.body!==undefined){o.method=opt.method||'POST';o.headers['Content-Type']='application/json';o.body=JSON.stringify(opt.body);}
+  const r=await fetch(path,o); let j=null; try{j=await r.json()}catch(e){}
+  if(r.status===401&&!path.startsWith('/api/login')){showLogin();throw new Error('Signed out');}
+  if(!r.ok)throw new Error((j&&j.error)||('Error '+r.status));
+  return j;
+}
+const act=async(fn,okMsg)=>{try{const r=await fn();if(okMsg)toast(okMsg,'ok');await tick();return r}catch(e){toast(e.message,'bad');return null}};
+
+/* ---------- ui helpers ---------- */
+function toast(msg,kind=''){
+  const t=document.createElement('div');t.className='toast '+kind;
+  t.innerHTML=(kind==='ok'?`<span class="ok">${ic('check')}</span>`:kind==='bad'?`<span class="bad">${ic('x')}</span>`:ic('bolt'))+`<span>${esc(msg)}</span>`;
+  $('#toasts').appendChild(t);
+  setTimeout(()=>{t.classList.add('out');setTimeout(()=>t.remove(),320)},3600);
+}
+let modals=[];
+function openModal(html,onClose){
+  const el=document.createElement('div');el.className='overlay';el.innerHTML=`<div class="modal">${html}</div>`;
+  el._onClose=onClose;
+  el.addEventListener('mousedown',e=>{if(e.target===el)closeModal()});
+  el.addEventListener('click',e=>{if(e.target.closest('[data-x]'))closeModal()});
+  document.body.appendChild(el);modals.push(el);return el.firstChild;
+}
+function closeModal(silent){
+  const el=modals.pop();if(!el)return;el.remove();
+  if(!silent&&el._onClose)el._onClose();
+}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&modals.length)closeModal()});
+function ask({title,sub,fields=[],ok='Confirm',danger=false}){
+  return new Promise(res=>{
+    const m=openModal(`<h2>${title}</h2>${sub?`<p class="mut">${sub}</p>`:''}<form id="askf">${fields.map(f=>f.type==='check'
+      ?`<label class="chk"><input type="checkbox" name="${f.id}" ${f.value?'checked':''}> ${f.label}</label>`
+      :`<label class="fld"><span>${f.label}</span><input name="${f.id}" type="${f.type||'text'}" ${f.attrs||''} placeholder="${esc(f.placeholder||'')}" value="${esc(f.value??'')}" autocomplete="off"></label>`).join('')}
+      <div class="mact"><button type="button" class="btn" data-x>Cancel</button><button class="btn ${danger?'danger':'primary'}">${ok}</button></div></form>`,()=>res(null));
+    const f=$('#askf',m),first=f.querySelector('input:not([type=checkbox])');first&&setTimeout(()=>first.focus(),30);
+    f.onsubmit=e=>{e.preventDefault();const o={};for(const x of fields){const i=f.elements[x.id];o[x.id]=x.type==='check'?i.checked:i.value}closeModal(true);res(o)};
+  });
+}
+function ago(ts){
+  const s=Math.max(0,Math.round(Date.now()/1000+skew-ts));
+  if(s<5)return 'just now';if(s<60)return s+'s ago';if(s<3600)return Math.floor(s/60)+'m ago';
+  if(s<86400)return Math.floor(s/3600)+'h ago';return new Date(ts*1000).toLocaleDateString([], {month:'short',day:'numeric'});
+}
+function countTo(el,to,fmt=money){
+  if(!el)return;const from=+el.dataset.v||0;
+  if(el.dataset.v===undefined){el.dataset.v=to;el.textContent=fmt(to);return}
+  if(from===to)return;el.dataset.v=to;const t0=performance.now();
+  (function f(t){const p=Math.min(1,(t-t0)/650),e=1-Math.pow(1-p,3);el.textContent=fmt(Math.round(from+(to-from)*e));if(p<1)requestAnimationFrame(f)})(t0);
+}
+const bankCard=a=>`<div class="bcard g${a.grad} ${a.status==='frozen'?'frozen':''}" data-acc="${a.id}">
+ <div class="row"><div class="chip"></div><span class="cl">${ic('nfc')}</span></div>
+ <div><div class="bal">${money(a.balance)}</div><div class="nm">${esc(a.name)}</div></div>
+ <div class="row sm"><span>${a.uid_masked?esc(a.uid_masked):'NO CARD LINKED'}</span><span>${a.status==='frozen'?'FROZEN':a.has_pin?'PIN':''}</span></div></div>`;
+const wavesSVG=()=>`<svg class="waves" viewBox="0 0 120 120" fill="none" stroke="url(#wg)" stroke-width="8" stroke-linecap="round"><path class="w1" d="M46 44a22 22 0 0 1 0 32"/><path class="w2" d="M62 30a42 42 0 0 1 0 60"/><path class="w3" d="M78 16a62 62 0 0 1 0 88"/></svg>`;
+
+/* ---------- terminal preview ---------- */
+function termScreen(v){
+  const head=`<div class="ts-head"><span>${esc(v.merchant)}</span><span><i class="dot on"></i>online</span></div>`;
+  const flash=v.flash?`<div class="ts-flash">${esc(v.flash.msg)}</div>`:'';
+  if(v.mode==='charge')return head+`<div class="ts-body"><div class="ts-lab">TOTAL</div><div class="ts-amt">${money(v.amount)}</div><div class="ts-memo">${esc(v.memo)}</div>${wavesSVG()}<div class="ts-tap">Tap card to pay</div><div class="ts-bar"><i id="ts-fill"></i></div><div class="ts-cancel">Cancel</div></div>${flash}`;
+  if(v.mode==='pin')return head+`<div class="ts-body"><div class="ts-lab">${esc((v.holder||'').toUpperCase())}</div><div class="ts-amt" style="font-size:40px">${money(v.amount)}</div><div class="ts-memo">Enter your PIN</div><div class="ts-dots"><i></i><i></i><i></i><i></i></div><div class="ts-memo" style="color:#fda4af">${v.attempts_left<3?v.attempts_left+' tries left':''}</div><div class="ts-kp">${'123456789'.split('').map(n=>`<b>${n}</b>`).join('')}<b>&times;</b><b>0</b><b>&#10003;</b></div></div>${flash}`;
+  if(v.mode==='result'){const r=v.result;return head+`<div class="ts-body"><div class="ts-circle ${r.ok?'ok':'no'}"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">${r.ok?I.check:I.x}</svg></div><div class="ts-title">${esc(r.title)}</div><div class="ts-sub">${esc(r.sub)}</div><div class="ts-amt" style="font-size:36px;margin-top:20px">${money(r.amount)}</div>${r.ok&&r.balance!=null?`<div class="ts-sub">Remaining ${money(r.balance)}</div>`:''}</div>`}
+  return head+`<div class="ts-body" style="justify-content:center">${wavesSVG()}<div class="ts-idle-t">Ready</div><div class="ts-sub">Waiting for a payment</div></div>`;
+}
+const termSig=v=>JSON.stringify([v.mode,v.amount,v.memo,v.flash&&v.flash.id,v.result&&v.result.id,v.attempts_left,v.holder,v.merchant]);
+function termPreview(v,box){
+  const sig=termSig(v);
+  if(box._sig!==sig){box._sig=sig;box.innerHTML=termScreen(v)}
+  const f=$('#ts-fill',box);if(f)f.style.width=Math.max(0,Math.min(100,(v.expires_in/(v.total||60))*100))+'%';
+}
+
+/* ---------- views ---------- */
+const V={};
+
+V.overview={
+  mount(el){
+    el.innerHTML=`<div class="kpis">
+      <div class="panel kpi"><div class="lab">${ic('wallet')}Total balance held</div><div class="val" id="k-bal">$0.00</div></div>
+      <div class="panel kpi"><div class="lab">${ic('bolt')}Volume today</div><div class="val" id="k-vol">$0.00</div></div>
+      <div class="panel kpi"><div class="lab">${ic('card')}Payments today</div><div class="val" id="k-pay">0</div></div>
+      <div class="panel kpi"><div class="lab">${ic('users')}Accounts</div><div class="val" id="k-acc">0</div></div></div>
+    <div class="grid2">
+      <div class="panel"><div class="ph"><h3>Payment volume &middot; 7 days</h3><span class="mut" id="chart-total"></span></div><div id="chart"></div></div>
+      <div class="panel"><div class="ph"><h3>Live activity</h3><span class="pill"><i class="dot on"></i>live</span></div><div class="feed" id="feed"></div></div>
+    </div>
+    <div class="panel" style="margin-bottom:16px"><div class="ph"><h3>Cards</h3><button class="btn sm" data-go="accounts">Manage</button></div><div class="cards-row" id="ov-cards"></div></div>
+    <div class="panel"><div class="ph"><h3>Recent transactions</h3><button class="btn sm" data-go="transactions">View all</button></div><div class="twrap"><table class="tbl"><tbody id="ov-tx"></tbody></table></div></div>`;
+    this.sigs={};
+  },
+  update(){
+    const st=S.stats;
+    countTo($('#k-bal'),st.total_balance);countTo($('#k-vol'),st.volume_today);
+    countTo($('#k-pay'),st.payments_today,n=>String(n));countTo($('#k-acc'),st.accounts,n=>String(n));
+    const sg=JSON.stringify(st.volume_7d);
+    if(this.sigs.c!==sg){this.sigs.c=sg;drawChart($('#chart'),st.volume_7d);
+      const tot=st.volume_7d.reduce((a,d)=>a+d.cents,0);$('#chart-total').textContent=money(tot)+' total'}
+    const fk={payment:'ok',declined:'bad',tap_unknown:'bad',tap:'',enroll:'cy',account:'mu',adjust:'warn',refund:'cy',charge:'',cancel:'mu',pin:'warn'};
+    const fs=JSON.stringify(S.events.map(e=>[e.ts,e.text]));
+    if(this.sigs.f!==fs){this.sigs.f=fs;
+      $('#feed').innerHTML=S.events.length?S.events.map(e=>`<div class="fi"><span class="fd ${fk[e.kind]||''}"></span><span class="ft">${esc(e.text)}</span><span class="fa">${ago(e.ts)}</span></div>`).join(''):`<div class="empty">Nothing yet. Send a charge from the Terminal tab.</div>`}
+    const cs=JSON.stringify(S.accounts.slice(0,6));
+    if(this.sigs.a!==cs){this.sigs.a=cs;
+      $('#ov-cards').innerHTML=S.accounts.slice(0,6).map(bankCard).join('')||`<div class="bcard add-card" data-go="accounts">${ic('plus')}Create your first account</div>`}
+    const ts=JSON.stringify(S.recent.map(t=>t.id));
+    if(this.sigs.t!==ts){this.sigs.t=ts;$('#ov-tx').innerHTML=txRows(S.recent,false)||`<tr><td class="empty">No transactions yet</td></tr>`}
+  }
+};
+function drawChart(el,days){
+  const W=560,H=210,pad=26,bw=44,max=Math.max(100,...days.map(d=>d.cents)),gap=(W-bw*7)/6;
+  const bars=days.map((d,i)=>{const h=Math.max(d.cents?6:0,(d.cents/max)*(H-pad-24)),x=i*(bw+gap),y=H-pad-h;
+    const lab=new Date(d.start*1000).toLocaleDateString([], {weekday:'short'});
+    return `<g><title>${lab}: ${money(d.cents)} (${d.count} payments)</title><rect x="${x}" y="${H-pad-(H-pad-24)}" width="${bw}" height="${H-pad-24}" rx="10" fill="rgba(255,255,255,.04)"/><rect class="bar" x="${x}" y="${H-pad}" width="${bw}" height="0" rx="10" fill="url(#bg1)" data-y="${y}" data-h="${h}"/><text x="${x+bw/2}" y="${H-6}" fill="#8b95b5" font-size="12" font-weight="600" text-anchor="middle">${lab}</text>${d.cents?`<text x="${x+bw/2}" y="${y-7}" fill="#c4bcff" font-size="11.5" font-weight="700" text-anchor="middle">${money(d.cents).replace('.00','')}</text>`:''}</g>`}).join('');
+  el.innerHTML=`<svg viewBox="0 0 ${W} ${H}">${bars}</svg>`;
+  requestAnimationFrame(()=>requestAnimationFrame(()=>$$('.bar',el).forEach(b=>{b.setAttribute('y',b.dataset.y);b.setAttribute('height',b.dataset.h)})));
+}
+function txRows(list,withAction){
+  return list.map(t=>`<tr><td class="mut">${ago(t.ts)}</td><td><b>${esc(t.account_name)}</b></td><td><span class="bdg b-${t.type}">${t.type}</span></td><td class="mut">${esc(t.memo)}</td><td class="r ${t.amount<0?'amt-neg':'amt-pos'}"><b>${t.amount>0?'+':''}${money(t.amount)}</b></td><td class="r mut">${money(t.balance_after)}</td>${withAction?`<td class="r">${t.type==='payment'&&!t.refunded?`<button class="btn sm" data-refund="${t.id}">${ic('undo')}Refund</button>`:t.refunded?'<span class="mut">refunded</span>':''}</td>`:''}</tr>`).join('');
+}
+
+/* ---- terminal ---- */
+let amt=0, memoText='', dismissed=null;
+V.terminal={
+  mount(el){
+    el.innerHTML=`<div class="tgrid">
+      <div class="panel pos" id="pos">
+        <div class="ph"><h3>New charge</h3><span class="mut" id="lasttap"></span></div>
+        <div class="pos-amt zero" id="pos-amt">$0.00</div>
+        <div class="chips">${[100,500,1000,2000].map(c=>`<button data-set="${c}">${money(c).replace('.00','')}</button>`).join('')}</div>
+        <input class="memo" id="pos-memo" maxlength="40" placeholder="What's it for? (optional)">
+        <div class="keypad">${'123456789'.split('').map(n=>`<button data-k="${n}">${n}</button>`).join('')}<button data-k="00">00</button><button data-k="0">0</button><button data-k="del" aria-label="Delete">&#9003;</button></div>
+        <button class="btn primary big" id="pos-send" disabled>${ic('nfc')}Send to terminal</button>
+        <div class="lock" id="pos-lock" hidden></div>
+      </div>
+      <div><div class="device"><div class="dwrap"><div class="dscreen" id="dscreen"></div></div></div><div class="dcap" id="dcap">Live mirror of the terminal screen</div></div></div>`;
+    $('#pos-memo').value=memoText;$('#pos-memo').oninput=e=>memoText=e.target.value;
+    this.draw();
+  },
+  draw(){const a=$('#pos-amt');a.textContent=money(amt);a.classList.toggle('zero',!amt);$('#pos-send').disabled=!amt},
+  update(){
+    const c=S.charge,t=S.terminal,lock=$('#pos-lock');
+    termPreview(t,$('#dscreen'));
+    const lt=S.last_tap;$('#lasttap').textContent=lt?`Last tap: ${lt.name||lt.uid_masked} \u00b7 ${ago(lt.ts)}`:'';
+    const dev=S.devices.find(d=>d.role==='terminal');
+    $('#dcap').innerHTML=dev&&dev.online?'Live mirror of the terminal screen':'<span class="bad">Terminal screen is offline</span> &middot; this is a preview';
+    const active=c&&(c.status==='pending'||c.status==='need_pin');
+    const recent=c&&c.finished_at&&(S.server_time-c.finished_at<12)&&dismissed!==c.id;
+    if(!active&&!recent){lock.hidden=true;return}
+    lock.hidden=false;
+    let chip='',btn='';
+    if(active){
+      chip=`<span class="status-chip sc-wait"><i class="spin"></i>${c.status==='need_pin'?esc(c.holder||'Customer')+' is entering PIN':'Waiting for card &middot; '+c.expires_in+'s'}</span>`;
+      btn=`<button class="btn danger" data-cancel="${c.id}">Cancel charge</button>`;
+    }else{
+      const ok=c.status==='approved';
+      chip=`<span class="status-chip ${ok?'sc-ok':'sc-bad'}">${ic(ok?'check':'x')}${ok?'Approved &middot; '+esc(c.holder||''):c.status==='declined'?'Declined &middot; '+esc(c.reason||''):c.status==='expired'?'Timed out':'Cancelled'}</span>`;
+      btn=`<button class="btn primary" data-dismiss="${c.id}">New charge</button>`;
+    }
+    const sig=JSON.stringify([c.id,c.status,c.expires_in]);
+    if(lock._sig!==sig){lock._sig=sig;lock.innerHTML=`<div class="mut">${esc(c.memo||'Charge')}</div><div class="big-amt">${money(c.amount)}</div>${chip}<div style="margin-top:10px">${btn}</div>`}
+  }
+};
+
+/* ---- accounts ---- */
+V.accounts={
+  q:'',
+  mount(el){
+    el.innerHTML=`<div class="toolbar"><div class="search">${ic('search')}<input id="acc-q" placeholder="Search accounts" value="${esc(this.q)}"></div><div class="sp"></div><button class="btn primary" id="new-acc">${ic('plus')}New account</button></div><div class="cards-row" id="acc-grid"></div>`;
+    $('#acc-q').oninput=e=>{this.q=e.target.value;this.sig='';this.update()};
+    $('#new-acc').onclick=newAccount;this.sig='';
+  },
+  update(){
+    const list=S.accounts.filter(a=>a.name.toLowerCase().includes(this.q.toLowerCase()));
+    const sg=JSON.stringify(list);
+    if(sg===this.sig)return;this.sig=sg;
+    $('#acc-grid').innerHTML=list.map(bankCard).join('')+`<div class="bcard add-card" id="add-card">${ic('plus')}New account</div>`;
+    $('#add-card').onclick=newAccount;
+  }
+};
+async function newAccount(){
+  const r=await ask({title:'New account',sub:'Create a wallet, then link an NFC card to it.',ok:'Create account',fields:[
+    {id:'name',label:'Name',placeholder:'e.g. Ada Lovelace'},
+    {id:'balance',label:'Starting balance ($)',type:'number',attrs:'step="0.01" min="0"',placeholder:'0.00'},
+    {id:'pin',label:'4-digit PIN (optional)',type:'password',attrs:'inputmode="numeric" maxlength="4" pattern="\\d{4}"',placeholder:'\u2022\u2022\u2022\u2022'},
+    {id:'enroll',type:'check',label:'Link a card right now',value:true}]});
+  if(!r)return;
+  const res=await act(()=>api('/api/accounts',{body:{name:r.name,balance:r.balance,pin:r.pin,enroll:r.enroll}}),'Account created');
+  if(res&&r.enroll)openAccount(res.id);
+}
+let openAcc=null;
+function accModalHTML(a){
+  const en=S.enroll&&S.enroll.account_id===a.id;
+  return `<div style="max-width:340px;margin:0 auto 18px">${bankCard(a)}</div>
+  ${en?`<div class="enroll-box"><div class="ring"></div><div><b>Tap the card on the reader</b><div class="mut" style="font-size:13px">Waiting&hellip; ${S.enroll.expires_in}s &middot; <a href="#" data-enroll-cancel style="color:var(--acc2)">cancel</a></div></div></div>`:''}
+  <div class="mrow"><button class="btn primary" data-a="topup">${ic('up')}Add money</button><button class="btn" data-a="withdraw">${ic('down')}Withdraw</button>
+  <button class="btn" data-a="link">${ic('nfc')}${a.uid?'Replace card':'Link card'}</button><button class="btn" data-a="pin">${ic('lock')}${a.has_pin?'Change PIN':'Set PIN'}</button>
+  <button class="btn" data-a="freeze">${ic(a.status==='frozen'?'play':'pause')}${a.status==='frozen'?'Unfreeze':'Freeze'}</button><button class="btn" data-a="rename">Rename</button></div>
+  <div class="ph" style="margin-top:6px"><h3>Recent activity</h3>${a.uid?`<button class="btn sm" data-a="unlink">Unlink card</button>`:''}</div>
+  <div class="twrap"><table class="tbl" style="min-width:0"><tbody id="acc-tx"></tbody></table></div>
+  <div class="mact" style="margin-top:16px"><button class="btn danger sm" data-a="delete">${ic('trash')}Close account</button><button class="btn" data-x>Done</button></div>`;
+}
+async function openAccount(id){
+  const a=S.accounts.find(x=>x.id===id);if(!a)return;
+  openAcc={id,sig:''};
+  const m=openModal(`<h2>${esc(a.name)}</h2><div id="accbody"></div>`,()=>{openAcc=null});
+  m.onclick=async e=>{
+    const b=e.target.closest('[data-a]');
+    if(e.target.closest('[data-enroll-cancel]')){e.preventDefault();await act(()=>api('/api/enroll',{method:'DELETE'}));return}
+    if(!b)return;const k=b.dataset.a,cur=S.accounts.find(x=>x.id===id);if(!cur)return;
+    if(k==='topup'||k==='withdraw'){
+      const r=await ask({title:k==='topup'?'Add money':'Withdraw',sub:esc(cur.name)+' \u00b7 balance '+money(cur.balance),ok:k==='topup'?'Add':'Withdraw',fields:[{id:'amount',label:'Amount ($)',type:'number',attrs:'step="0.01" min="0.01"',placeholder:'0.00'},{id:'memo',label:'Note (optional)',attrs:'maxlength="60"'}]});
+      if(r)await act(()=>api(`/api/accounts/${id}/adjust`,{body:{kind:k,amount:r.amount,memo:r.memo}}),k==='topup'?'Money added':'Withdrawn');
+    }else if(k==='link'){await act(()=>api('/api/enroll',{body:{account_id:id}}))}
+    else if(k==='pin'){
+      const r=await ask({title:cur.has_pin?'Change PIN':'Set PIN',sub:'Customers enter this on the terminal. Leave empty to remove the PIN.',ok:'Save PIN',fields:[{id:'pin',label:'4-digit PIN',type:'password',attrs:'inputmode="numeric" maxlength="4"',placeholder:'\u2022\u2022\u2022\u2022'}]});
+      if(r)await act(()=>api('/api/accounts/'+id,{method:'PATCH',body:{pin:r.pin}}),r.pin?'PIN saved':'PIN removed');
+    }else if(k==='freeze'){await act(()=>api('/api/accounts/'+id,{method:'PATCH',body:{status:cur.status==='frozen'?'active':'frozen'}}),cur.status==='frozen'?'Card unfrozen':'Card frozen')}
+    else if(k==='rename'){const r=await ask({title:'Rename',ok:'Save',fields:[{id:'name',label:'Name',value:cur.name,attrs:'maxlength="40"'}]});if(r)await act(()=>api('/api/accounts/'+id,{method:'PATCH',body:{name:r.name}}),'Renamed')}
+    else if(k==='unlink'){await act(()=>api(`/api/accounts/${id}/unlink`,{method:'POST',body:{}}),'Card unlinked')}
+    else if(k==='delete'){const r=await ask({title:'Close this account?',sub:`${esc(cur.name)} will be removed. Past transactions stay in the ledger.`,ok:'Close account',danger:true});
+      if(r){const ok=await act(()=>api('/api/accounts/'+id,{method:'DELETE'}),'Account closed');if(ok)closeModal()}}
+  };
+  refreshAccModal();
+}
+async function refreshAccModal(){
+  if(!openAcc)return;const a=S.accounts.find(x=>x.id===openAcc.id);
+  if(!a){return}
+  const sg=JSON.stringify([a,S.enroll&&S.enroll.expires_in,S.last_txn_id]);
+  if(openAcc.sig===sg)return;
+  const prevUid=openAcc.uid;openAcc.sig=sg;
+  if(prevUid===null&&a.uid)toast('Card linked to '+a.name,'ok');openAcc.uid=a.uid||null;
+  const body=$('#accbody');if(!body)return;body.innerHTML=accModalHTML(a);
+  try{const tx=await api('/api/transactions?limit=6&account_id='+a.id);const t=$('#acc-tx');
+    if(t)t.innerHTML=tx.length?tx.map(x=>`<tr><td class="mut">${ago(x.ts)}</td><td><span class="bdg b-${x.type}">${x.type}</span></td><td class="r ${x.amount<0?'amt-neg':'amt-pos'}"><b>${x.amount>0?'+':''}${money(x.amount)}</b></td></tr>`).join(''):`<tr><td class="empty">No activity yet</td></tr>`}catch(e){}
+}
+
+/* ---- transactions ---- */
+V.transactions={
+  type:'',q:'',
+  mount(el){
+    el.innerHTML=`<div class="toolbar"><div class="search">${ic('search')}<input id="tx-q" placeholder="Search name or note" value="${esc(this.q)}"></div>
+      <div class="seg" id="tx-seg">${[['','All'],['payment','Payments'],['topup','Top-ups'],['withdrawal','Withdrawals'],['refund','Refunds']].map(([v,l])=>`<button data-t="${v}" class="${this.type===v?'on':''}">${l}</button>`).join('')}</div>
+      <div class="sp"></div><a class="btn" href="/api/transactions.csv" download>${ic('dl')}Export CSV</a></div>
+      <div class="panel"><div class="twrap"><table class="tbl"><thead><tr><th>Time</th><th>Account</th><th>Type</th><th>Note</th><th class="r">Amount</th><th class="r">Balance</th><th></th></tr></thead><tbody id="tx-body"></tbody></table></div></div>`;
+    let tm;$('#tx-q').oninput=e=>{this.q=e.target.value;clearTimeout(tm);tm=setTimeout(()=>this.load(),250)};
+    $('#tx-seg').onclick=e=>{const b=e.target.closest('[data-t]');if(!b)return;this.type=b.dataset.t;$$('#tx-seg button').forEach(x=>x.classList.toggle('on',x===b));this.load()};
+    this.last=-1;this.load();
+  },
+  async load(){
+    try{const l=await api(`/api/transactions?limit=300&type=${encodeURIComponent(this.type)}&q=${encodeURIComponent(this.q)}`);
+      const b=$('#tx-body');if(b)b.innerHTML=txRows(l,true)||`<tr><td colspan="7" class="empty">No transactions match</td></tr>`}catch(e){}
+  },
+  update(){if(S.last_txn_id!==this.last){this.last=S.last_txn_id;this.load()}}
+};
+
+/* ---- settings ---- */
+V.settings={
+  async mount(el){
+    el.innerHTML='<div class="empty">Loading&hellip;</div>';
+    let s;try{s=await api('/api/settings')}catch(e){return}
+    if(view!=='settings')return;
+    const cfg=`const char* SERVER_HOST = "${s.server_host}";\nconst char* DEVICE_KEY  = "${s.device_key}";`;
+    el.innerHTML=`${s.warnings.map(w=>`<div class="warn-box">&#9888; ${esc(w)}</div>`).join('')}
+    <div class="grid2"><div class="panel"><div class="ph"><h3>Terminal</h3></div>
+      <label class="fld"><span>Merchant name (shown on the terminal)</span><input id="s-m" maxlength="24" value="${esc(s.merchant)}"></label>
+      <label class="fld"><span>Charge timeout: <b id="s-tv">${s.timeout}</b> seconds</span><input id="s-t" type="range" min="15" max="180" step="5" value="${s.timeout}"></label>
+      <button class="btn primary" id="s-save">Save settings</button></div>
+    <div class="panel"><div class="ph"><h3>Connect your ESP32s</h3><button class="btn sm" id="s-copy">${ic('copy')}Copy</button></div>
+      <p class="mut" style="font-size:14px;margin-bottom:12px">Paste these two lines into both sketches (reader and terminal), plus your Wi-Fi name and password.</p>
+      <pre class="code" id="s-cfg">${esc(cfg)}</pre></div></div>`;
+    $('#s-t').oninput=e=>$('#s-tv').textContent=e.target.value;
+    $('#s-save').onclick=()=>act(()=>api('/api/settings',{body:{merchant:$('#s-m').value,timeout:+$('#s-t').value}}),'Settings saved');
+    $('#s-copy').onclick=()=>{navigator.clipboard&&navigator.clipboard.writeText(cfg).then(()=>toast('Copied','ok'))};
+  },
+  update(){}
+};
+
+/* ---------- core ---------- */
+function drawPills(){
+  const mk=(role,label)=>{const d=S.devices.find(x=>x.role===role);const on=d&&d.online;
+    const extra=on&&d.info&&d.info.rssi?` &middot; ${esc(d.info.rssi)} dBm`:'';
+    return `<span class="pill"><i class="dot ${on?'on':'off'}"></i>${label} ${on?'online'+extra:d?'offline':'not seen'}</span>`};
+  $('#pills').innerHTML=mk('reader','Reader')+mk('terminal','Terminal');
+}
+function handleState(s){
+  skew=s.server_time-Date.now()/1000;
+  const c=s.charge;
+  if(prevCharge&&c&&prevCharge.id===c.id&&['pending','need_pin'].includes(prevCharge.status)&&c.status!==prevCharge.status){
+    if(c.status==='approved')toast(`${c.holder||'Customer'} paid ${money(c.amount)}`,'ok');
+    else if(c.status==='declined')toast(`Declined: ${c.reason||''}`,'bad');
+  }
+  prevCharge=c;S=s;drawPills();
+  const v=V[view];v&&v.update&&v.update();refreshAccModal();
+}
+let busy=false;
+async function tick(){
+  if(!authed||busy)return;busy=true;
+  try{handleState(await api('/api/state?tz='+new Date().getTimezoneOffset()))}catch(e){}finally{busy=false}
+}
+function route(){
+  const h=(location.hash||'#/overview').replace('#/','');view=V[h]?h:'overview';
+  $$('#nav button,#tabbar button').forEach(b=>b.classList.toggle('on',b.dataset.go===view));
+  $('#title').textContent=NAV.find(n=>n[0]===view)[1];
+  const el=$('#view');el.style.animation='none';el.offsetHeight;el.style.animation='';
+  V[view].mount(el);if(S&&V[view].update)V[view].update();
+}
+function showLogin(){authed=false;S=null;$('#app').hidden=true;$('#login').hidden=false;modals.splice(0).forEach(m=>m.remove());setTimeout(()=>$('#lpw').focus(),50)}
+async function showApp(){
+  authed=true;$('#login').hidden=true;$('#app').hidden=false;
+  $('#nav').innerHTML=NAV.map(([k,l,i])=>`<button data-go="${k}">${ic(i)}${l}</button>`).join('');
+  $('#tabbar').innerHTML=NAV.map(([k,l,i])=>`<button data-go="${k}">${ic(i)}${l}</button>`).join('');
+  $('#logout').innerHTML=ic('out')+'Sign out';
+  $('#srvtxt').textContent=location.host;
+  await tick();route();
+}
+document.addEventListener('click',async e=>{
+  const g=e.target.closest('[data-go]');if(g){location.hash='#/'+g.dataset.go;return}
+  const ac=e.target.closest('[data-acc]');if(ac&&!e.target.closest('.overlay')){openAccount(+ac.dataset.acc);return}
+  const rf=e.target.closest('[data-refund]');
+  if(rf){const r=await ask({title:'Refund this payment?',sub:'The money goes back to the customer\u2019s balance.',ok:'Refund',danger:true});if(r){await act(()=>api(`/api/transactions/${rf.dataset.refund}/refund`,{method:'POST',body:{}}),'Refunded');V.transactions.load&&view==='transactions'&&V.transactions.load()}return}
+  const k=e.target.closest('[data-k]');
+  if(k&&view==='terminal'){const v=k.dataset.k;if(v==='del')amt=Math.floor(amt/10);else if(v==='00')amt=Math.min(amt*100,9999999);else amt=Math.min(amt*10+(+v),9999999);V.terminal.draw();return}
+  const st=e.target.closest('[data-set]');if(st&&view==='terminal'){amt=+st.dataset.set;V.terminal.draw();return}
+  const cn=e.target.closest('[data-cancel]');if(cn){await act(()=>api(`/api/charges/${cn.dataset.cancel}/cancel`,{method:'POST',body:{}}),'Charge cancelled');return}
+  const dm=e.target.closest('[data-dismiss]');if(dm){dismissed=dm.dataset.dismiss;amt=0;memoText='';$('#pos-memo').value='';V.terminal.draw();V.terminal.update();return}
+  if(e.target.closest('#pos-send')){
+    const r=await act(()=>api('/api/charges',{body:{amount:amt/100,memo:memoText}}),'Sent to terminal');
+    if(r)dismissed=null;return}
+});
+$('#logout').onclick=async()=>{await api('/api/logout',{method:'POST',body:{}}).catch(()=>{});showLogin()};
+$('#lform').onsubmit=async e=>{
+  e.preventDefault();$('#lerr').textContent='';
+  try{await api('/api/login',{body:{password:$('#lpw').value}});$('#lpw').value='';showApp()}
+  catch(err){$('#lerr').textContent=err.message}
+};
+window.addEventListener('hashchange',()=>authed&&route());
+setInterval(()=>{if(!document.hidden)tick()},1500);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)tick()});
+(async()=>{try{const s=await api('/api/session');s.authed?showApp():showLogin()}catch(e){showLogin()}})();
+})();
+</script>
+</body>
+</html>
+"""
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=True)
