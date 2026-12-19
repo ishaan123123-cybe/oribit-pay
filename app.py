@@ -8,6 +8,11 @@ Deploy on PythonAnywhere (https://www2322.pythonanywhere.com):
   WSGI file:   from app import app as application
   Then change ADMIN_PASSWORD and DEVICE_KEY below (and in both .ino files).
 
+Sounds: the server decides what sound each step makes ("cues"). Every event
+(charge sent, card tapped, PIN needed, wrong PIN, processing, approved, declined,
+card linked, timeout, cancel...) adds a named cue. The reader fetches its cues in
+the /api/tap reply and from /api/cues, the dashboard gets its cues in /api/state.
+
 This is a play-money system for a hobby project. NFC card UIDs are not secret,
 so do not use it to move real money.
 """
@@ -120,6 +125,10 @@ CREATE TABLE IF NOT EXISTS events(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, kind TEXT, text TEXT
 );
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS cues(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, name TEXT NOT NULL,
+  target TEXT NOT NULL, info TEXT DEFAULT ''
+);
 """
 
 
@@ -183,6 +192,36 @@ def log_event(kind, text):
     d = db()
     d.execute("INSERT INTO events(ts,kind,text) VALUES(?,?,?)", (now(), kind, text))
     d.execute("DELETE FROM events WHERE id < (SELECT MAX(id) FROM events) - 300")
+
+
+# ---- sound cues: the server decides what sound each device / the dashboard plays ----
+ALL_TARGETS = "reader,terminal,web"
+
+
+def cue(name, to=ALL_TARGETS, info=""):
+    d = db()
+    cur = d.execute("INSERT INTO cues(ts,name,target,info) VALUES(?,?,?,?)", (now(), name, to, info))
+    d.execute("DELETE FROM cues WHERE id < ?", (cur.lastrowid - 200,))
+    return cur.lastrowid
+
+
+def cues_since(target, after):
+    """(cues newer than `after` for this target, newest cue id). after < 0 = just sync, play nothing."""
+    d = db()
+    last = d.execute("SELECT COALESCE(MAX(id),0) m FROM cues").fetchone()["m"]
+    if after < 0:
+        return [], last
+    rows = d.execute(
+        "SELECT id,name,info FROM cues WHERE id>? AND id<=? AND ts>=? AND (','||target||',') LIKE ? ORDER BY id",
+        (after, last, now() - 8, f"%,{target},%")).fetchall()
+    return [{"id": r["id"], "name": r["name"], "info": r["info"]} for r in rows], last
+
+
+def cue_after_arg(j=None):
+    try:
+        return int((j or {}).get("cue_after", request.args.get("cue_after", -1)))
+    except (TypeError, ValueError):
+        return -1
 
 
 # ================================ HELPERS ==================================
@@ -316,9 +355,11 @@ def get_enroll():
 # ---- charges ----
 def expire_charges():
     t = now()
-    db().execute(
+    cur = db().execute(
         "UPDATE charges SET status='expired', reason='Timed out', finished_at=? "
         "WHERE status IN ('pending','need_pin') AND expires_at<?", (t, t))
+    if cur.rowcount > 0:
+        cue("expired")
 
 
 def active_charge():
@@ -352,8 +393,11 @@ def settle(cid, acc_id):
     name = acc["name"] if acc else "Unknown"
     if res[0] == "approved":
         log_event("payment", f"{name} paid {money(ch['amount'])}")
+        cue("approved", info=money(ch["amount"]))
     else:
         log_event("declined", f"{name} declined ({res[1]}) {money(ch['amount'])}")
+        why = (res[1] or "").lower()
+        cue("declined_funds" if "insufficient" in why else "declined_frozen" if "frozen" in why else "declined")
     return res
 
 
@@ -504,7 +548,13 @@ def api_state():
     recent = [tx_json(r) for r in d.execute(TX_SELECT + " ORDER BY t.id DESC LIMIT 8")]
     last_id = d.execute("SELECT COALESCE(MAX(id),0) m FROM transactions").fetchone()["m"]
     events = [dict(r) for r in d.execute("SELECT ts,kind,text FROM events ORDER BY id DESC LIMIT 14")]
+    try:
+        web_after = int(request.args.get("cue", -1))
+    except ValueError:
+        web_after = -1
+    web_cues, cue_last = cues_since("web", web_after)
     return jsonify(
+        cues=web_cues, cue_last=cue_last,
         server_time=t, stats=stats, devices=devices, terminal=terminal_view(), charge=charge,
         enroll={"account_id": en["account_id"], "expires_in": en["until"] - t} if en else None,
         last_tap=lt, recent=recent, last_txn_id=last_id, events=events, accounts=accounts,
@@ -547,6 +597,7 @@ def accounts_create():
     if j.get("enroll"):
         start_enroll(aid)
     log_event("account", f"Account created: {name}")
+    cue("account_created", "web")
     return jsonify(id=aid)
 
 
@@ -566,6 +617,7 @@ def accounts_patch(aid):
             raise Bad("Bad status")
         d.execute("UPDATE accounts SET status=?, failed_pins=0, locked_until=0 WHERE id=?", (j["status"], aid))
         log_event("account", f"{a['name']} {'frozen' if j['status'] == 'frozen' else 'unfrozen'}")
+        cue("freeze" if j["status"] == "frozen" else "unfreeze", "web")
     if "pin" in j:
         pin = str(j["pin"] or "")
         if pin and not re.fullmatch(r"\d{4}", pin):
@@ -595,6 +647,7 @@ def accounts_adjust(aid):
         else:
             raise Bad("Bad request")
     log_event("adjust", f"{a['name']}: {'+' if kind == 'topup' else '-'}{money(amt)}")
+    cue("topup" if kind == "topup" else "withdraw", "web")
     return jsonify(ok=True)
 
 
@@ -648,6 +701,7 @@ def charge_create():
                   (cid, amt, memo, "pending", t, t + get_settings()["timeout"]))
     set_kv("flash", "")
     log_event("charge", f"Charge {money(amt)} sent to terminal" + (f" - {memo}" if memo else ""))
+    cue("charge_new")
     return jsonify(id=cid)
 
 
@@ -655,8 +709,10 @@ def charge_create():
 @admin_required
 def charge_cancel(cid):
     with tx() as c:
-        c.execute("UPDATE charges SET status='cancelled', reason='Cancelled', finished_at=? "
-                  "WHERE id=? AND status IN ('pending','need_pin')", (now(), cid))
+        cur = c.execute("UPDATE charges SET status='cancelled', reason='Cancelled', finished_at=? "
+                        "WHERE id=? AND status IN ('pending','need_pin')", (now(), cid))
+    if cur.rowcount > 0:
+        cue("cancelled")
     log_event("cancel", "Charge cancelled")
     return jsonify(ok=True)
 
@@ -712,6 +768,7 @@ def tx_refund(tid):
         c.execute("UPDATE transactions SET refunded=1 WHERE id=?", (tid,))
         apply_balance(c, t["account_id"], -t["amount"], "refund", f"Refund of #{tid}")
     log_event("refund", f"Refunded {money(-t['amount'])}")
+    cue("refund", "web")
     return jsonify(ok=True)
 
 
@@ -763,6 +820,11 @@ def dev_tap():
     touch_device(str(j.get("device") or "reader-1")[:24], "reader")
     d = db()
     set_kv("last_tap", json.dumps({"uid": uid, "ts": now()}))
+    after = cue_after_arg(j)
+
+    def reply(**kw):
+        cs, last = cues_since("reader", after)
+        return jsonify(cues=cs, cue_last=last, **kw)
 
     # 1) linking a card to an account?
     en = get_enroll()
@@ -771,13 +833,15 @@ def dev_tap():
                           (uid, en["account_id"])).fetchone()
         if other:
             log_event("tap_unknown", f"Card already linked to {other['name']}")
-            return jsonify(result="duplicate", name=other["name"])
+            cue("duplicate")
+            return reply(result="duplicate", name=other["name"])
         acc = d.execute("SELECT * FROM accounts WHERE id=? AND status!='closed'", (en["account_id"],)).fetchone()
         if acc:
             d.execute("UPDATE accounts SET uid=? WHERE id=?", (uid, acc["id"]))
             set_kv("enroll", "")
             log_event("enroll", f"Card {mask_uid(uid)} linked to {acc['name']}")
-            return jsonify(result="enrolled", name=acc["name"])
+            cue("enrolled")
+            return reply(result="enrolled", name=acc["name"])
         set_kv("enroll", "")
 
     acc = d.execute("SELECT * FROM accounts WHERE uid=? AND status!='closed'", (uid,)).fetchone()
@@ -786,38 +850,47 @@ def dev_tap():
         log_event("tap_unknown", f"Unknown card {mask_uid(uid)}")
         if ch:
             set_flash("error", "Card not recognised")
-        return jsonify(result="unknown")
+        cue("unknown_card")
+        return reply(result="unknown")
     if not ch:
         log_event("tap", f"{acc['name']} tapped their card")
-        return jsonify(result="known", name=acc["name"])
+        cue("known_card")
+        return reply(result="known", name=acc["name"])
 
     # 2) a charge is waiting
     if acc["status"] != "active":
         with tx() as c:
             finish_charge(c, ch["id"], "declined", "Card is frozen", acc["id"])
         log_event("declined", f"{acc['name']} declined (frozen)")
-        return jsonify(result="declined", reason="Card is frozen", name=acc["name"])
+        cue("declined_frozen")
+        return reply(result="declined", reason="Card is frozen", name=acc["name"])
     if acc["locked_until"] > now():
         with tx() as c:
             finish_charge(c, ch["id"], "declined", "PIN locked, try later", acc["id"])
         log_event("declined", f"{acc['name']} declined (PIN locked)")
-        return jsonify(result="declined", reason="PIN locked", name=acc["name"])
+        cue("declined_locked")
+        return reply(result="declined", reason="PIN locked", name=acc["name"])
     if ch["status"] == "need_pin" and ch["account_id"] == acc["id"]:
-        return jsonify(result="pin", name=acc["name"])
+        cue("pin_needed")
+        return reply(result="pin", name=acc["name"])
     if acc["pin_hash"]:
         d.execute("UPDATE charges SET status='need_pin', account_id=? WHERE id=?", (acc["id"], ch["id"]))
         d.execute("UPDATE accounts SET failed_pins=0 WHERE id=? AND locked_until<?", (acc["id"], now()))
         log_event("pin", f"{acc['name']} tapped - waiting for PIN")
-        return jsonify(result="pin", name=acc["name"])
-    status, reason, bal = settle(ch["id"], acc["id"])
-    return jsonify(result=status, reason=reason, name=acc["name"], balance=bal)
+        cue("pin_needed")
+        return reply(result="pin", name=acc["name"])
+    status, reason, bal = settle(ch["id"], acc["id"])      # settle() adds the approved / declined cue
+    return reply(result=status, reason=reason, name=acc["name"], balance=bal)
 
 
 @app.get("/api/terminal/state")
 @device_required
 def dev_terminal_state():
     touch_device(request.args.get("id", "terminal-1"), "terminal")
-    return jsonify(terminal_view())
+    v = terminal_view()
+    cs, last = cues_since("terminal", cue_after_arg())     # terminal sketch can use these later
+    v["cues"], v["cue_last"] = cs, last
+    return jsonify(v)
 
 
 @app.post("/api/terminal/pin")
@@ -834,10 +907,12 @@ def dev_terminal_pin():
     if acc["locked_until"] > now():
         with tx() as c:
             finish_charge(c, ch["id"], "declined", "PIN locked, try later", acc["id"])
+        cue("declined_locked")
         return jsonify(ok=False, status="declined")
     if re.fullmatch(r"\d{4}", pin) and check_password_hash(acc["pin_hash"], pin):
         db().execute("UPDATE accounts SET failed_pins=0, locked_until=0 WHERE id=?", (acc["id"],))
-        status, _r, _b = settle(ch["id"], acc["id"])
+        cue("processing", "reader,terminal")                # PIN accepted -> "processing" blip
+        status, _r, _b = settle(ch["id"], acc["id"])        # then approved / declined cue
         return jsonify(ok=status == "approved", status=status)
     fails = acc["failed_pins"] + 1
     if fails >= MAX_PIN_TRIES:
@@ -845,11 +920,13 @@ def dev_terminal_pin():
         with tx() as c:
             finish_charge(c, ch["id"], "declined", "Too many wrong PINs", acc["id"])
         log_event("declined", f"{acc['name']} locked after wrong PINs")
+        cue("declined_locked")
         return jsonify(ok=False, status="declined")
     db().execute("UPDATE accounts SET failed_pins=? WHERE id=?", (fails, acc["id"]))
     left = MAX_PIN_TRIES - fails
     set_flash("error", f"Wrong PIN - {left} {'try' if left == 1 else 'tries'} left")
     log_event("pin", f"Wrong PIN for {acc['name']}")
+    cue("pin_wrong", "reader,terminal", str(left))
     return jsonify(ok=False, status="wrong", attempts_left=left)
 
 
@@ -858,10 +935,23 @@ def dev_terminal_pin():
 def dev_terminal_cancel():
     j = request.get_json(silent=True) or {}
     with tx() as c:
-        c.execute("UPDATE charges SET status='cancelled', reason='Cancelled at terminal', finished_at=? "
-                  "WHERE id=? AND status IN ('pending','need_pin')", (now(), j.get("charge_id")))
+        cur = c.execute("UPDATE charges SET status='cancelled', reason='Cancelled at terminal', finished_at=? "
+                        "WHERE id=? AND status IN ('pending','need_pin')", (now(), j.get("charge_id")))
+    if cur.rowcount > 0:
+        cue("cancelled")
     log_event("cancel", "Charge cancelled at the terminal")
     return jsonify(ok=True)
+
+
+@app.get("/api/cues")
+@device_required
+def dev_cues():
+    role = request.args.get("role", "reader")
+    if role not in ("reader", "terminal"):
+        role = "reader"
+    touch_device(request.args.get("id", f"{role}-1"), role)   # polling doubles as the heartbeat
+    cs, last = cues_since(role, cue_after_arg())
+    return jsonify(cues=cs, cue_last=last)
 
 
 # ============================== FRONT END ==================================
@@ -1150,7 +1240,57 @@ cal:'<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 1
 };
 const ic=(n,c='')=>`<svg class="ic ${c}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${I[n]}</svg>`;
 
-let S=null, authed=false, view='overview', skew=0, prevCharge=null;
+let S=null, authed=false, view='overview', skew=0, prevCharge=null, lastCue=-1;
+
+/* ---------- sounds (same glass-bell voice as the NFC reader) ---------- */
+const SND=(()=>{
+  let ctx=null,muted=false;
+  try{muted=localStorage.getItem('orbit_mute')==='1'}catch(e){}
+  const ensure=()=>{
+    if(!ctx){const A=window.AudioContext||window.webkitAudioContext;if(!A)return null;ctx=new A()}
+    if(ctx.state==='suspended')ctx.resume();return ctx};
+  // [startMs, Hz, ringMs, loudness 0-1, brightness 0-1]
+  const P={
+    charge_new:[[0,1568,140,.5,.35],[150,1568,260,.55,.35]],
+    processing:[[0,1319,70,.45,.25],[80,1568,90,.5,.25]],
+    pin_needed:[[0,1175,220,.65,.45],[120,1568,380,.75,.45]],
+    pin_wrong:[[0,1175,150,.7,.2],[130,988,300,.75,.15]],
+    approved:[[0,1047,260,.75,.65],[110,1568,650,.9,.7],[110,3136,350,.1,0]],
+    enrolled:[[0,1047,260,.72,.6],[120,1319,260,.78,.6],[240,1568,300,.82,.6],[360,2093,700,.88,.55]],
+    known_card:[[0,1568,380,.8,.55]],
+    unknown_card:[[0,988,140,.7,.2],[150,740,380,.75,.15]],
+    declined:[[0,1319,200,.8,.25],[140,880,420,.85,.15]],
+    declined_funds:[[0,1319,150,.75,.25],[120,1047,150,.75,.2],[240,784,420,.85,.15]],
+    declined_frozen:[[0,660,150,.85,.1],[170,660,350,.85,.1]],
+    cancelled:[[0,1047,120,.55,.25],[110,784,220,.55,.15]],
+    topup:[[0,1319,200,.7,.5],[90,1760,420,.8,.5]],
+    withdraw:[[0,1760,200,.65,.4],[90,1319,380,.7,.35]],
+    refund:[[0,1568,200,.6,.4],[120,1175,260,.65,.35],[240,1568,420,.7,.4]],
+    account_created:[[0,1047,220,.7,.6],[110,1568,500,.8,.6]],
+    freeze:[[0,1175,140,.6,.2],[120,880,300,.6,.15]],
+    unfreeze:[[0,880,140,.6,.2],[120,1175,300,.65,.3]]
+  };
+  P.duplicate=P.unknown_card;P.declined_locked=P.declined_frozen;P.expired=P.cancelled;
+  function note(c,out,t0,f,dur,amp,br){
+    const g=c.createGain();g.connect(out);
+    g.gain.setValueAtTime(0.0001,t0);
+    g.gain.linearRampToValueAtTime(amp,t0+.008);
+    g.gain.exponentialRampToValueAtTime(0.002,t0+dur);
+    [[1,1],[2,.3*br],[3,.1*br],[1.004,.35]].forEach(([m,a])=>{
+      if(a<=0)return;const o=c.createOscillator(),og=c.createGain();
+      o.type='sine';o.frequency.value=f*m;og.gain.value=a/1.35;
+      o.connect(og);og.connect(g);o.start(t0);o.stop(t0+dur+.05)});
+  }
+  function play(name){
+    if(muted)return;const p=P[name];if(!p)return;const c=ensure();if(!c)return;
+    const out=c.createGain();out.gain.value=.3;out.connect(c.destination);
+    const t=c.currentTime+.02;
+    p.forEach(([s,f,d,a,b])=>note(c,out,t+s/1000,f,d/1000,a,b));
+  }
+  document.addEventListener('pointerdown',()=>{if(!muted)ensure()},{passive:true});
+  return{play,isMuted:()=>muted,toggle(){muted=!muted;try{localStorage.setItem('orbit_mute',muted?'1':'0')}catch(e){}if(!muted)play('known_card')}};
+})();
+
 const NAV=[['overview','Overview','home'],['terminal','Terminal','card'],['accounts','Accounts','users'],['transactions','Transactions','list'],['settings','Settings','sliders']];
 
 /* ---------- api ---------- */
@@ -1437,10 +1577,11 @@ function drawPills(){
   const mk=(role,label)=>{const d=S.devices.find(x=>x.role===role);const on=d&&d.online;
     const extra=on&&d.info&&d.info.rssi?` &middot; ${esc(d.info.rssi)} dBm`:'';
     return `<span class="pill"><i class="dot ${on?'on':'off'}"></i>${label} ${on?'online'+extra:d?'offline':'not seen'}</span>`};
-  $('#pills').innerHTML=mk('reader','Reader')+mk('terminal','Terminal');
+  $('#pills').innerHTML=mk('reader','Reader')+mk('terminal','Terminal')+`<button class="pill" data-snd title="Dashboard sounds">${SND.isMuted()?'\u{1F507} Sound off':'\u{1F50A} Sound on'}</button>`;
 }
 function handleState(s){
   skew=s.server_time-Date.now()/1000;
+  if(Array.isArray(s.cues)){if(lastCue>=0)s.cues.slice(-3).forEach(c=>SND.play(c.name));if(s.cue_last>=0)lastCue=s.cue_last}
   const c=s.charge;
   if(prevCharge&&c&&prevCharge.id===c.id&&['pending','need_pin'].includes(prevCharge.status)&&c.status!==prevCharge.status){
     if(c.status==='approved')toast(`${c.holder||'Customer'} paid ${money(c.amount)}`,'ok');
@@ -1452,7 +1593,7 @@ function handleState(s){
 let busy=false;
 async function tick(){
   if(!authed||busy)return;busy=true;
-  try{handleState(await api('/api/state?tz='+new Date().getTimezoneOffset()))}catch(e){}finally{busy=false}
+  try{handleState(await api('/api/state?tz='+new Date().getTimezoneOffset()+'&cue='+lastCue))}catch(e){}finally{busy=false}
 }
 function route(){
   const h=(location.hash||'#/overview').replace('#/','');view=V[h]?h:'overview';
@@ -1461,7 +1602,7 @@ function route(){
   const el=$('#view');el.style.animation='none';el.offsetHeight;el.style.animation='';
   V[view].mount(el);if(S&&V[view].update)V[view].update();
 }
-function showLogin(){authed=false;S=null;$('#app').hidden=true;$('#login').hidden=false;modals.splice(0).forEach(m=>m.remove());setTimeout(()=>$('#lpw').focus(),50)}
+function showLogin(){authed=false;S=null;lastCue=-1;$('#app').hidden=true;$('#login').hidden=false;modals.splice(0).forEach(m=>m.remove());setTimeout(()=>$('#lpw').focus(),50)}
 async function showApp(){
   authed=true;$('#login').hidden=true;$('#app').hidden=false;
   $('#nav').innerHTML=NAV.map(([k,l,i])=>`<button data-go="${k}">${ic(i)}${l}</button>`).join('');
@@ -1471,6 +1612,7 @@ async function showApp(){
   await tick();route();
 }
 document.addEventListener('click',async e=>{
+  if(e.target.closest('[data-snd]')){SND.toggle();drawPills();return}
   const g=e.target.closest('[data-go]');if(g){location.hash='#/'+g.dataset.go;return}
   const ac=e.target.closest('[data-acc]');if(ac&&!e.target.closest('.overlay')){openAccount(+ac.dataset.acc);return}
   const rf=e.target.closest('[data-refund]');
@@ -1491,7 +1633,7 @@ $('#lform').onsubmit=async e=>{
   catch(err){$('#lerr').textContent=err.message}
 };
 window.addEventListener('hashchange',()=>authed&&route());
-setInterval(()=>{if(!document.hidden)tick()},1500);
+setInterval(()=>{if(!document.hidden)tick()},1000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)tick()});
 (async()=>{try{const s=await api('/api/session');s.authed?showApp():showLogin()}catch(e){showLogin()}})();
 })();
