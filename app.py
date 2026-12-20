@@ -4,15 +4,15 @@ Orbit Pay - tap-to-pay + mini-bank + item register for ESP32 NFC readers and the
 4.0" ESP32-32E touchscreen payment terminal.
 
 New in this version
-  * Items: register products with a price and an NFC tag or barcode (Items tab).
-  * Scanning: tap an item tag on the reader, scan a barcode with a USB scanner or the
-    phone camera (Register tab) and the item lands in the cart.
-  * Cart: the terminal shows the cart; press Charge there (or on the dashboard), the
-    customer taps their card, and the sale is recorded with an item summary.
-  * Sounds: richer sound set (scanner beep that rises as the cart grows, item linked,
-    cart cleared, busy ...). The server still decides which cue plays where.
+  * Items no longer need NFC. Every item gets a "bar code" you simply DRAW on paper:
+    item #5 = five thick vertical lines. Messy is fine, it only counts the lines.
+  * Register tab: press Camera once, it stays on, and every paper you hold up is added to
+    the cart as soon as the lines are steady (about half a second). Real printed barcodes
+    and QR codes also still work where the browser supports BarcodeDetector.
+  * Items tab shows how many bars each item needs. You can pick the number yourself.
+  * Cards (accounts) still use NFC exactly as before.
 
-Deploy exactly like before (Render / PythonAnywhere). The database upgrades itself.
+Deploy exactly like before (Render / PythonAnywhere). The database does not change.
 This is a play-money system for a hobby project. NFC UIDs are not secret,
 so do not use it to move real money.
 """
@@ -43,6 +43,7 @@ PIN_LOCK_SECS = 300
 ENROLL_SECS = 30        # how long "link a card / tag" waits for a scan
 MAX_CENTS = 10_000_000  # $100,000 hard cap per amount
 MAX_QTY = 99
+MAX_BARS = 20           # drawn bar codes go from 1 bar to this many bars
 DEFAULT_ADMIN_PW = "orbit-admin"
 DEFAULT_DEVICE_KEY = "orbit-device-key"
 # ===========================================================================
@@ -277,6 +278,34 @@ def code_norm(s):
     return s[:40] if len(s) >= 3 else ""
 
 
+# ---- drawn bar codes: item "5 bars" is stored as the code BAR05 ----
+def bars_code(n):
+    return f"BAR{n:02d}"
+
+
+def bars_of(code):
+    m = re.fullmatch(r"BAR(\d{2})", code or "")
+    return int(m.group(1)) if m else None
+
+
+def parse_bars(v):
+    try:
+        n = int(str(v).strip())
+    except (TypeError, ValueError):
+        raise Bad(f"Bars must be a whole number from 1 to {MAX_BARS}")
+    if n < 1 or n > MAX_BARS:
+        raise Bad(f"Bars must be from 1 to {MAX_BARS}")
+    return n
+
+
+def next_free_bars():
+    used = {bars_of(r["code"]) for r in db().execute("SELECT code FROM items WHERE status='active'")}
+    for n in range(1, MAX_BARS + 1):
+        if n not in used:
+            return n
+    return None
+
+
 def mask_uid(u):
     return "\u2022\u2022\u2022\u2022 " + u[-4:] if u else None
 
@@ -336,9 +365,14 @@ def acc_json(r):
 
 
 def item_json(r):
+    n = bars_of(r["code"])
+    if n:
+        label = f"{n} bar" + ("" if n == 1 else "s")
+    else:
+        label = ("\u2022\u2022\u2022\u2022 " + r["code"][-4:]) if r["code"] else None
     return {
         "id": r["id"], "name": r["name"], "price": r["price"], "code": r["code"],
-        "code_masked": ("\u2022\u2022\u2022\u2022 " + r["code"][-4:]) if r["code"] else None,
+        "bars": n, "label": label,
         "sold": r["sold"], "grad": r["id"] % 6,
     }
 
@@ -467,7 +501,7 @@ def cart_clear():
         cue("cart_cleared", "reader,web")
 
 
-# ---- items: enrolment and scanning ----
+# ---- items: scanning (NFC tags on old items still work, but are no longer needed) ----
 def item_by_code(code):
     return db().execute("SELECT * FROM items WHERE code=? AND status='active'", (code,)).fetchone()
 
@@ -877,6 +911,22 @@ def check_code_free(code, item_id=None):
         raise Bad("That code belongs to an account card")
 
 
+def code_from_fields(j, item_id=None):
+    """Work out the item's code from the 'bars' and 'code' fields. Bars win. Returns None for no code."""
+    bars_raw = str(j.get("bars") or "").strip()
+    raw = str(j.get("code") or "").strip()
+    if bars_raw:
+        code = bars_code(parse_bars(bars_raw))
+    elif raw:
+        code = code_norm(raw)
+        if not code:
+            raise Bad("Code must have at least 3 letters or numbers")
+    else:
+        return None
+    check_code_free(code, item_id)
+    return code
+
+
 @app.get("/api/items")
 @admin_required
 def items_list():
@@ -892,25 +942,21 @@ def items_create():
     if not name:
         raise Bad("Name is required")
     price = to_cents(j.get("price"))
-    raw = str(j.get("code") or "").strip()
-    code = code_norm(raw) if raw else None
-    if raw and not code:
-        raise Bad("Code must have at least 3 letters or numbers")
-    if code:
-        check_code_free(code)
+    code = code_from_fields(j)
+    if code is None:                       # nothing chosen: hand out the next free bar count
+        n = next_free_bars()
+        code = bars_code(n) if n else None
     cur = db().execute("INSERT INTO items(name,price,code,created_at) VALUES(?,?,?,?)", (name, price, code, now()))
     iid = cur.lastrowid
-    if j.get("enroll") and not code:
-        start_item_enroll(iid)
     log_event("item", f"Item created: {name} {money(price)}")
     cue("account_created", "web")
-    return jsonify(id=iid)
+    return jsonify(id=iid, bars=bars_of(code), code=code)
 
 
 @app.patch("/api/items/<int:iid>")
 @admin_required
 def items_patch(iid):
-    it = need_item(iid)
+    need_item(iid)
     j = request.get_json(silent=True) or {}
     d = db()
     if "name" in j:
@@ -920,17 +966,9 @@ def items_patch(iid):
         d.execute("UPDATE items SET name=? WHERE id=?", (n, iid))
     if "price" in j:
         d.execute("UPDATE items SET price=? WHERE id=?", (to_cents(j["price"]), iid))
-    if "code" in j:
-        raw = str(j["code"] or "").strip()
-        if not raw:
-            d.execute("UPDATE items SET code=NULL WHERE id=?", (iid,))
-            log_event("item", f"Tag removed from {it['name']}")
-        else:
-            code = code_norm(raw)
-            if not code:
-                raise Bad("Code must have at least 3 letters or numbers")
-            check_code_free(code, iid)
-            d.execute("UPDATE items SET code=? WHERE id=?", (code, iid))
+    if "bars" in j or "code" in j:
+        code = code_from_fields(j, iid)
+        d.execute("UPDATE items SET code=? WHERE id=?", (code, iid))
     return jsonify(ok=True)
 
 
@@ -963,7 +1001,7 @@ def items_delete(iid):
 @app.post("/api/scan")
 @admin_required
 def api_scan():
-    """Barcode typed, scanned by a USB scanner or read by the phone camera."""
+    """A code read by the camera (drawn bars, barcode or QR), a USB scanner, or typed in."""
     j = request.get_json(silent=True) or {}
     code = code_norm(j.get("code"))
     if not code:
@@ -972,7 +1010,9 @@ def api_scan():
     r = item_flow(code)
     if r is None:
         cue("unknown_card", "web")
-        raise Bad("Unknown code. Register the item in the Items tab first.", 404)
+        n = bars_of(code)
+        raise Bad(f"No item has {n} bar{'' if n == 1 else 's'}. Set it up in the Items tab." if n
+                  else "Unknown code. Register the item in the Items tab first.", 404)
     if r["result"] == "busy":
         raise Bad("Finish or cancel the current charge first", 409)
     if r["result"] == "duplicate":
@@ -1469,6 +1509,16 @@ main{padding:28px 34px 70px;max-width:1320px;width:100%}
 .bump{animation:bump .35s}
 @keyframes bump{40%{transform:scale(1.06)}}
 
+/* ---------- drawn bars + camera ---------- */
+.bars{display:inline-flex;align-items:stretch;gap:4px;height:22px;vertical-align:middle;padding:4px 7px;border-radius:7px;background:#f4f4f0}
+.bars i{display:block;width:3px;background:#111;border-radius:1px}
+.cambox{position:relative;border-radius:16px;overflow:hidden;margin-bottom:14px;background:#000;max-width:560px;border:1px solid var(--line)}
+.cambox video{width:100%;display:block}
+.camband{position:absolute;left:0;right:0;top:30%;height:40%;border:2px solid var(--ok);box-shadow:0 0 0 9999px rgba(0,0,0,.38);pointer-events:none}
+.camband.hit{border-color:#fff;background:rgba(52,211,153,.25)}
+.camtip{position:absolute;left:0;right:0;bottom:8px;text-align:center;font-size:12.5px;font-weight:700;text-shadow:0 1px 4px #000}
+.camnum{position:absolute;left:10px;top:10px;padding:4px 11px;border-radius:99px;background:rgba(0,0,0,.6);font-weight:800;font-size:13px}
+
 .device{width:340px;max-width:100%;margin:0 auto;padding:13px;border-radius:40px;background:linear-gradient(160deg,#222c4e,#0a0f20);box-shadow:0 30px 70px rgba(0,0,0,.6),inset 0 0 0 1px rgba(255,255,255,.12),inset 0 2px 0 rgba(255,255,255,.1)}
 .dwrap{width:314px;height:471px;border-radius:26px;overflow:hidden;position:relative;background:#050914;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06)}
 .dscreen{position:absolute;left:0;top:0;width:320px;height:480px;transform:scale(.98125);transform-origin:0 0;background:linear-gradient(180deg,#0b1226,#070b16);display:flex;flex-direction:column;overflow:hidden}
@@ -1523,6 +1573,7 @@ main{padding:28px 34px 70px;max-width:1320px;width:100%}
 @keyframes slidein{from{opacity:0;transform:translateX(30px)}}
 pre.code{background:rgba(0,0,0,.35);border:1px solid var(--line);border-radius:14px;padding:16px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;overflow:auto;color:#c7d2fe;position:relative;line-height:1.6}
 .warn-box{background:rgba(251,191,36,.1);border:1px solid rgba(251,191,36,.4);color:#fde68a;border-radius:14px;padding:12px 16px;font-size:14px;margin-bottom:14px}
+.info-box{background:rgba(34,211,238,.08);border:1px solid rgba(34,211,238,.3);color:#c8f3fb;border-radius:14px;padding:12px 16px;font-size:14px;margin-bottom:14px}
 input[type=range]{width:100%;accent-color:var(--acc)}
 
 /* ---------- login ---------- */
@@ -1583,6 +1634,7 @@ input[type=range]{width:100%;accent-color:var(--acc)}
 const $=(s,r=document)=>r.querySelector(s), $$=(s,r=document)=>[...r.querySelectorAll(s)];
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const money=c=>(c<0?'-':'')+'$'+(Math.abs(c)/100).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+const MAXB=20;
 const I={
 home:'<path d="M3 11l9-8 9 8v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z"/>',
 card:'<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/>',
@@ -1731,6 +1783,7 @@ const bankCard=a=>`<div class="bcard g${a.grad} ${a.status==='frozen'?'frozen':'
  <div><div class="bal">${money(a.balance)}</div><div class="nm">${esc(a.name)}</div></div>
  <div class="row sm"><span>${a.uid_masked?esc(a.uid_masked):'NO CARD LINKED'}</span><span>${a.status==='frozen'?'FROZEN':a.has_pin?'PIN':''}</span></div></div>`;
 const wavesSVG=()=>`<svg class="waves" viewBox="0 0 120 120" fill="none" stroke="url(#wg)" stroke-width="8" stroke-linecap="round"><path class="w1" d="M46 44a22 22 0 0 1 0 32"/><path class="w2" d="M62 30a42 42 0 0 1 0 60"/><path class="w3" d="M78 16a62 62 0 0 1 0 88"/></svg>`;
+const barGlyph=i=>i.bars?`<span class="bars" title="${i.bars} bars">${'<i></i>'.repeat(i.bars)}</span> <span class="mut">${i.bars}</span>`:(i.label?`<span class="mut">${esc(i.label)}</span>`:'<span class="mut">none</span>');
 
 /* ---------- terminal preview ---------- */
 function termScreen(v){
@@ -1797,6 +1850,68 @@ function txRows(list,withAction){
   return list.map(t=>`<tr><td class="mut">${ago(t.ts)}</td><td><b>${esc(t.account_name)}</b></td><td><span class="bdg b-${t.type}">${t.type}</span></td><td class="mut">${esc(t.memo)}</td><td class="r ${t.amount<0?'amt-neg':'amt-pos'}"><b>${t.amount>0?'+':''}${money(t.amount)}</b></td><td class="r mut">${money(t.balance_after)}</td>${withAction?`<td class="r">${t.type==='payment'&&!t.refunded?`<button class="btn sm" data-refund="${t.id}">${ic('undo')}Refund</button>`:t.refunded?'<span class="mut">refunded</span>':''}</td>`:''}</tr>`).join('');
 }
 
+/* ---- camera scanner: reads hand-drawn bars (just counts the lines) + real barcodes / QR ---- */
+let cam=null;
+function stopCamera(){
+  if(cam){cam.stop=true;cam.stream&&cam.stream.getTracks().forEach(t=>t.stop());cam=null}
+  const b=$('#cam-box');if(b)b.hidden=true;
+  const bt=$('#cam-btn');if(bt)bt.innerHTML=ic('cam')+'Camera';
+}
+/* count the dark vertical strokes in one horizontal stripe of the picture; -1 = nothing clear */
+function stripeBars(img,w,y0,y1){
+  const p=new Float32Array(w),q=new Float32Array(w),n=y1-y0;
+  for(let x=0;x<w;x++){let s=0;for(let y=y0;y<y1;y++){const i=(y*w+x)*4;s+=img[i]*.3+img[i+1]*.59+img[i+2]*.11}p[x]=s/n}
+  for(let x=0;x<w;x++)q[x]=(p[Math.max(0,x-1)]+p[x]+p[Math.min(w-1,x+1)])/3;
+  const sorted=Array.from(q).sort((a,b)=>a-b),dk=sorted[Math.floor(w*.04)],bg=sorted[Math.floor(w*.9)];
+  if(bg-dk<50)return -1;                       // not enough contrast: no ink in view
+  const th=(bg+dk)/2;let runs=[],st=-1;
+  for(let x=0;x<=w;x++){const d=x<w&&q[x]<th;if(d&&st<0)st=x;else if(!d&&st>=0){runs.push([st,x-1]);st=-1}}
+  runs=runs.filter(r=>{const wd=r[1]-r[0]+1;return wd>=2&&wd<=w*.12&&r[0]>0&&r[1]<w-1});   // ignore specks, blobs and the frame edge
+  return runs.length;
+}
+async function runCamera(c){
+  const v=c.video,cv=document.createElement('canvas'),ctx=cv.getContext('2d',{willReadFrequently:true});
+  const det=('BarcodeDetector' in window)?new BarcodeDetector():null;
+  let tickN=0,streak=0,last=0,held='',seen=0;
+  const hit=code=>{seen=Date.now();if(code===held)return;held=code;
+    const bd=$('.camband');if(bd){bd.classList.add('hit');setTimeout(()=>bd.classList.remove('hit'),250)}
+    scanCode(code)};
+  while(!c.stop){
+    tickN++;
+    if(v.videoWidth){
+      const w=320,h=Math.max(60,Math.round(w*v.videoHeight/v.videoWidth));cv.width=w;cv.height=h;
+      ctx.drawImage(v,0,0,w,h);
+      const img=ctx.getImageData(0,0,w,h).data;
+      const a=Math.floor(h*.3),b=Math.floor(h*.7),s=Math.max(2,Math.floor((b-a)/3));
+      const cs=[0,1,2].map(k=>stripeBars(img,w,a+k*s,a+(k+1)*s));   // the same count in all 3 stripes = real vertical lines
+      const n=(cs[0]>0&&cs[0]===cs[1]&&cs[1]===cs[2]&&cs[0]<=MAXB)?cs[0]:0;
+      let real='';
+      if(det&&tickN%3===0){try{const r=await det.detect(v);if(r.length)real=String(r[0].rawValue||'').replace(/[^0-9A-Za-z._-]/g,'').toUpperCase()}catch(e){}}
+      const lab=$('#cam-num');
+      if(real.length>=3){hit(real);streak=0;if(lab)lab.textContent=real}
+      else if(n){
+        if(n===last)streak++;else{last=n;streak=1}
+        seen=Date.now();
+        if(lab)lab.textContent=n+' bar'+(n===1?'':'s')+(streak>=4?' \u2713':'\u2026');
+        if(streak>=4)hit('BAR'+String(n).padStart(2,'0'));
+      }else{last=0;streak=0;if(lab&&Date.now()-seen>400)lab.textContent='looking\u2026'}
+      if(held&&Date.now()-seen>800)held='';          // paper went away: the next one counts again
+    }
+    await new Promise(r=>setTimeout(r,90));
+  }
+}
+async function toggleCamera(){
+  if(cam){stopCamera();return}
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){toast('Camera needs a secure (https) page','bad');return}
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280}},audio:false});
+    const video=$('#cam-v');video.srcObject=stream;await video.play();
+    cam={stream,video,stop:false};
+    $('#cam-box').hidden=false;$('#cam-btn').innerHTML=ic('x')+'Stop camera';
+    runCamera(cam);
+  }catch(e){toast('Camera not available. Allow camera access and try again.','bad')}
+}
+
 /* ---- register (items + cart + scanning) ---- */
 async function scanCode(code){
   try{const r=await api('/api/scan',{body:{code}});
@@ -1805,32 +1920,17 @@ async function scanCode(code){
   tick();
 }
 async function cartAdd(id,delta){try{await api('/api/cart/add',{body:{item_id:id,delta}})}catch(e){toast(e.message,'bad')}tick()}
-async function openCamera(){
-  if(!('BarcodeDetector' in window)){toast('This browser cannot scan with the camera. Use a USB scanner or type the code.','bad');return}
-  let stream=null,stop=false;
-  const m=openModal(`<h2>Scan with camera</h2><p class="mut">Point it at a barcode or QR code.</p><video id="cam-v" playsinline muted style="width:100%;border-radius:16px;background:#000"></video><div class="mact"><button class="btn" data-x>Close</button></div>`,()=>{stop=true;stream&&stream.getTracks().forEach(t=>t.stop())});
-  try{
-    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
-    const v=$('#cam-v',m);v.srcObject=stream;await v.play();
-    const det=new BarcodeDetector();let last='',lt=0;
-    (async function loop(){
-      while(!stop){
-        try{const r=await det.detect(v);if(r.length){const c=String(r[0].rawValue||''),t=Date.now();
-          if(c&&(c!==last||t-lt>2500)){last=c;lt=t;await scanCode(c.replace(/[^0-9A-Za-z._-]/g,''))}}}catch(e){}
-        await new Promise(r=>setTimeout(r,250));
-      }})();
-  }catch(e){toast('Camera not available','bad');closeModal()}
-}
 V.register={
   mount(el){
     el.innerHTML=`<div class="tgrid"><div>
-      <div class="toolbar"><div class="search">${ic('nfc')}<input id="scan-in" placeholder="Scan a barcode or type a code, then Enter" autocomplete="off" autocapitalize="off"></div><button class="btn" id="cam-btn">${ic('cam')}Camera</button></div>
+      <div class="toolbar"><div class="search">${ic('nfc')}<input id="scan-in" placeholder="Type or scan a code, then Enter" autocomplete="off" autocapitalize="off"></div><button class="btn primary" id="cam-btn">${ic('cam')}Camera</button></div>
+      <div class="cambox" id="cam-box" hidden><video id="cam-v" playsinline muted></video><div class="camband"></div><div class="camnum" id="cam-num">looking&hellip;</div><div class="camtip">Hold the paper so the bars cross the box</div></div>
       <div class="igrid" id="reg-grid"></div></div>
       <div class="panel pos" id="cart-panel"></div></div>`;
     this.sg='';this.sc='';this.lastTotal=null;
     const si=$('#scan-in');
     si.onkeydown=e=>{if(e.key!=='Enter')return;const code=si.value.trim();si.value='';if(code)scanCode(code)};
-    $('#cam-btn').onclick=openCamera;
+    $('#cam-btn').onclick=toggleCamera;
     $('#reg-grid').onclick=e=>{const t=e.target.closest('[data-add]');if(t)cartAdd(+t.dataset.add,1)};
     $('#cart-panel').onclick=async e=>{
       const q=e.target.closest('[data-q]');if(q){const [id,d]=q.dataset.q.split(':');cartAdd(+id,+d);return}
@@ -1842,7 +1942,7 @@ V.register={
   update(){
     const gs=JSON.stringify(S.items);
     if(gs!==this.sg){this.sg=gs;
-      $('#reg-grid').innerHTML=S.items.map(i=>`<button class="tile" data-add="${i.id}"><b>${esc(i.name)}</b><span><span class="pr">${money(i.price)}</span><div class="tg">${i.code_masked?esc(i.code_masked):'no tag yet'}</div></span></button>`).join('')||`<div class="empty" style="grid-column:1/-1">No items yet. Add some in the Items tab.</div>`}
+      $('#reg-grid').innerHTML=S.items.map(i=>`<button class="tile" data-add="${i.id}"><b>${esc(i.name)}</b><span><span class="pr">${money(i.price)}</span><div class="tg">${i.bars?i.bars+' bar'+(i.bars===1?'':'s'):i.label?esc(i.label):'no code yet'}</div></span></button>`).join('')||`<div class="empty" style="grid-column:1/-1">No items yet. Add some in the Items tab.</div>`}
     const c=S.charge,cj=S.cart;
     const active=c&&(c.status==='pending'||c.status==='need_pin');
     const recent=c&&c.finished_at&&(S.server_time-c.finished_at<8)&&['approved','declined'].includes(c.status);
@@ -1850,7 +1950,7 @@ V.register={
     if(cs===this.sc)return;this.sc=cs;
     let h=`<div class="ph"><h3>Cart</h3><span class="mut">${cj.count} item${cj.count===1?'':'s'}</span></div>`;
     if(recent&&!active)h+=`<div style="margin-bottom:10px"><span class="status-chip ${c.status==='approved'?'sc-ok':'sc-bad'}">${ic(c.status==='approved'?'check':'x')}${c.status==='approved'?'Paid &middot; '+esc(c.holder||''):'Declined &middot; '+esc(c.reason||'')}</span></div>`;
-    h+=cj.lines.map(l=>`<div class="cart-line"><div class="cn">${esc(l.name)}<div class="mut" style="font-size:12px;font-weight:500">${money(l.price)} each</div></div>${active?`<span class="mut">&times;${l.qty}</span>`:`<span class="qty"><button data-q="${l.item_id}:-1">&minus;</button>${l.qty}<button data-q="${l.item_id}:1">+</button></span>`}<span class="cp">${money(l.total)}</span></div>`).join('')||`<div class="empty">Scan an item tag or barcode,<br>or tap an item on the left.</div>`;
+    h+=cj.lines.map(l=>`<div class="cart-line"><div class="cn">${esc(l.name)}<div class="mut" style="font-size:12px;font-weight:500">${money(l.price)} each</div></div>${active?`<span class="mut">&times;${l.qty}</span>`:`<span class="qty"><button data-q="${l.item_id}:-1">&minus;</button>${l.qty}<button data-q="${l.item_id}:1">+</button></span>`}<span class="cp">${money(l.total)}</span></div>`).join('')||`<div class="empty">Press Camera and hold up a paper,<br>or tap an item on the left.</div>`;
     h+=`<div class="cart-total"><span class="mut">Total</span><span id="cart-sum">${money(cj.total)}</span></div>`;
     if(active)h+=`<div style="text-align:center"><span class="status-chip sc-wait"><i class="spin"></i>${c.status==='need_pin'?esc(c.holder||'Customer')+' is entering PIN':'Waiting for card &middot; '+c.expires_in+'s'}</span><div style="margin-top:12px"><button class="btn danger" data-cancel="${c.id}">Cancel charge</button></div></div>`;
     else h+=`<div class="cart-act"><button class="btn" data-clr ${cj.count?'':'disabled'}>Clear</button><button class="btn primary" data-chk ${cj.count?'':'disabled'}>${ic('nfc')}Charge ${money(cj.total)}</button></div>`;
@@ -1862,23 +1962,21 @@ V.register={
 
 /* ---- items ---- */
 async function newItem(){
-  const r=await ask({title:'New item',sub:'Give it a name and price. Then tap its NFC tag on the reader, or scan its barcode, to register it.',ok:'Create item',fields:[
+  const r=await ask({title:'New item',sub:'Give it a name and price. It gets a bar number: draw that many thick vertical lines on a piece of paper. Messy is fine.',ok:'Create item',fields:[
     {id:'name',label:'Name',placeholder:'e.g. Iced coffee',attrs:'maxlength="40"'},
     {id:'price',label:'Price ($)',type:'number',attrs:'step="0.01" min="0.01"',placeholder:'0.00'},
-    {id:'code',label:'Barcode (optional, if you already know it)',attrs:'maxlength="40"'},
-    {id:'enroll',type:'check',label:'Scan its tag or barcode right now',value:true}]});
+    {id:'bars',label:'Number of bars (1-'+MAXB+', leave empty for the next free one)',type:'number',attrs:'min="1" max="'+MAXB+'" step="1"',placeholder:'auto'},
+    {id:'code',label:'Real barcode instead (optional)',attrs:'maxlength="40"'}]});
   if(!r)return;
-  await act(()=>api('/api/items',{body:r}),'Item created');
+  const res=await act(()=>api('/api/items',{body:r}));
+  if(res){toast(res.bars?`${r.name}: draw ${res.bars} bar${res.bars===1?'':'s'}`:'Item created','ok')}
 }
 async function itemClick(e){
   const b=e.target.closest('[data-i]');if(!b)return;e.preventDefault();
   const k=b.dataset.i,id=+b.dataset.id,cur=S.items.find(x=>x.id===id);
-  if(k==='cancel'){await act(()=>api('/api/item-enroll',{method:'DELETE'}));return}
-  if(k==='tag'){await act(()=>api(`/api/items/${id}/enroll`,{method:'POST',body:{}}));return}
-  if(k==='unlink'){await act(()=>api('/api/items/'+id,{method:'PATCH',body:{code:''}}),'Tag removed');return}
   if(!cur)return;
   if(k==='edit'){
-    const r=await ask({title:'Edit item',ok:'Save',fields:[{id:'name',label:'Name',value:cur.name,attrs:'maxlength="40"'},{id:'price',label:'Price ($)',type:'number',value:(cur.price/100).toFixed(2),attrs:'step="0.01" min="0.01"'},{id:'code',label:'Barcode / tag code (optional)',value:cur.code||'',attrs:'maxlength="40"'}]});
+    const r=await ask({title:'Edit item',ok:'Save',fields:[{id:'name',label:'Name',value:cur.name,attrs:'maxlength="40"'},{id:'price',label:'Price ($)',type:'number',value:(cur.price/100).toFixed(2),attrs:'step="0.01" min="0.01"'},{id:'bars',label:'Number of bars (1-'+MAXB+')',type:'number',value:cur.bars||'',attrs:'min="1" max="'+MAXB+'" step="1"'},{id:'code',label:'Real barcode instead (optional)',value:cur.bars?'':(cur.code||''),attrs:'maxlength="40"'}]});
     if(r)await act(()=>api('/api/items/'+id,{method:'PATCH',body:r}),'Item saved');
   }else if(k==='del'){
     const r=await ask({title:'Delete item?',sub:esc(cur.name)+' will be removed from the register.',ok:'Delete',danger:true});
@@ -1889,22 +1987,16 @@ V.items={
   q:'',
   mount(el){
     el.innerHTML=`<div class="toolbar"><div class="search">${ic('search')}<input id="it-q" placeholder="Search items" value="${esc(this.q)}"></div><div class="sp"></div><button class="btn primary" id="it-new">${ic('plus')}New item</button></div>
-    <div id="it-en"></div>
-    <div class="panel"><div class="twrap"><table class="tbl"><thead><tr><th>Item</th><th class="r">Price</th><th>Tag / barcode</th><th class="r">Sold</th><th></th></tr></thead><tbody id="it-body"></tbody></table></div></div>`;
+    <div class="info-box">No NFC needed. On a piece of paper, draw as many <b>thick vertical lines</b> as the item's bar number, then hold it up to the camera in the Register tab. Neat is optional: it only counts the lines. Use a dark pen on light paper and keep the lines a bit apart.</div>
+    <div class="panel"><div class="twrap"><table class="tbl"><thead><tr><th>Item</th><th class="r">Price</th><th>Draw this</th><th class="r">Sold</th><th></th></tr></thead><tbody id="it-body"></tbody></table></div></div>`;
     $('#it-q').oninput=e=>{this.q=e.target.value;this.sig='';this.update()};
     $('#it-new').onclick=newItem;
-    el.onclick=itemClick;this.sig='';this.esig='';
+    el.onclick=itemClick;this.sig='';
   },
   update(){
-    const en=S.item_enroll,list=S.items.filter(i=>i.name.toLowerCase().includes(this.q.toLowerCase()));
-    const t=en&&S.items.find(i=>i.id===en.item_id);
-    const es=t?String(t.id):'';
-    if(es!==this.esig){this.esig=es;
-      $('#it-en').innerHTML=t?`<div class="enroll-box"><div class="ring"></div><div><b>Register ${esc(t.name)}</b><div class="mut" style="font-size:13px;margin:2px 0 8px">Tap its NFC tag on the reader, or scan a barcode below &middot; <span id="en-s">${en.expires_in}</span>s &middot; <a href="#" data-i="cancel" style="color:var(--acc2)">cancel</a></div><input class="memo" id="en-in" placeholder="Scan a barcode here, then Enter" autocomplete="off"></div></div>`:'';
-      const ei=$('#en-in');if(ei){ei.onkeydown=e=>{if(e.key==='Enter'){const c=ei.value.trim();ei.value='';if(c)scanCode(c)}};setTimeout(()=>ei.focus(),30)}}
-    else if(t){const s=$('#en-s');s&&(s.textContent=en.expires_in)}
+    const list=S.items.filter(i=>i.name.toLowerCase().includes(this.q.toLowerCase()));
     const sg=JSON.stringify(list);if(sg===this.sig)return;this.sig=sg;
-    $('#it-body').innerHTML=list.map(i=>`<tr><td><b>${esc(i.name)}</b></td><td class="r">${money(i.price)}</td><td>${i.code_masked?`<span class="mut">${esc(i.code_masked)}</span> <button class="btn sm" data-i="unlink" data-id="${i.id}">Unlink</button>`:`<button class="btn sm" data-i="tag" data-id="${i.id}">${ic('nfc')}Register tag</button>`}</td><td class="r mut">${i.sold}</td><td class="r"><button class="btn sm" data-i="edit" data-id="${i.id}">Edit</button> <button class="btn sm danger" data-i="del" data-id="${i.id}" aria-label="Delete">${ic('trash')}</button></td></tr>`).join('')||`<tr><td colspan="5" class="empty">No items yet. Create one, then scan its tag.</td></tr>`;
+    $('#it-body').innerHTML=list.map(i=>`<tr><td><b>${esc(i.name)}</b></td><td class="r">${money(i.price)}</td><td>${barGlyph(i)}</td><td class="r mut">${i.sold}</td><td class="r"><button class="btn sm" data-i="edit" data-id="${i.id}">Edit</button> <button class="btn sm danger" data-i="del" data-id="${i.id}" aria-label="Delete">${ic('trash')}</button></td></tr>`).join('')||`<tr><td colspan="5" class="empty">No items yet. Create one and draw its bars.</td></tr>`;
   }
 };
 
@@ -2093,13 +2185,14 @@ async function tick(){
   try{handleState(await api('/api/state?tz='+new Date().getTimezoneOffset()+'&cue='+lastCue))}catch(e){}finally{busy=false}
 }
 function route(){
+  stopCamera();
   const h=(location.hash||'#/overview').replace('#/','');view=V[h]?h:'overview';
   $$('#nav button,#tabbar button').forEach(b=>b.classList.toggle('on',b.dataset.go===view));
   $('#title').textContent=NAV.find(n=>n[0]===view)[1];
   const el=$('#view');el.style.animation='none';el.offsetHeight;el.style.animation='';el.onclick=null;
   V[view].mount(el);if(S&&V[view].update)V[view].update();
 }
-function showLogin(){authed=false;S=null;lastCue=-1;$('#app').hidden=true;$('#login').hidden=false;modals.splice(0).forEach(m=>m.remove());setTimeout(()=>$('#lpw').focus(),50)}
+function showLogin(){stopCamera();authed=false;S=null;lastCue=-1;$('#app').hidden=true;$('#login').hidden=false;modals.splice(0).forEach(m=>m.remove());setTimeout(()=>$('#lpw').focus(),50)}
 async function showApp(){
   authed=true;$('#login').hidden=true;$('#app').hidden=false;
   $('#nav').innerHTML=NAV.map(([k,l,i])=>`<button data-go="${k}">${ic(i)}${l}</button>`).join('');
